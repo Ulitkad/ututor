@@ -67,3 +67,25 @@ class AdvanceInput(BaseModel):
 class AnswerInput(BaseModel):
     item_id: int
     choices: list[str | int] = Field(min_length=1, max_length=100)
+
+
+class TelegramAnswerInput(BaseModel):
+    item_key: str = Field(min_length=1, max_length=128)
+    choices: list[str | int] = Field(min_length=1, max_length=100)
+
+
+class TelegramAdvanceInput(BaseModel):
+    item_key: str = Field(min_length=1, max_length=128)
+
+
+class HomeworkProfileInput(NameInput):
+    kind: Literal["student", "group"] = "student"
+    note: str = Field(default="", max_length=1000)
+
+
+class StudentBindingInput(BaseModel):
+    student_id: int
+
+
+class HomeworkListInput(BaseModel):
+    list_id: int

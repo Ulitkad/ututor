@@ -1,6 +1,7 @@
 import base64
 import os
 import random
+import re
 import secrets
 from collections import defaultdict
 from contextlib import asynccontextmanager
@@ -16,6 +17,7 @@ from . import auth, models as m, schemas as s
 from .database import Base, SessionLocal, engine, get_db
 from .parser import CATEGORIES, ParseError, parse_lines, solution, task_layout
 from .migrations import migrate
+from . import telegram as tg
 
 
 @asynccontextmanager
@@ -249,7 +251,8 @@ def create_list(folder_id: int, data: s.ListInput, db: Session = Depends(get_db)
 @app.get("/api/lists/{list_id}")
 def get_list(list_id: int, db: Session = Depends(get_db), user=Depends(auth.current_user)):
     task_list, folder = owned_list(list_id, user, db)
-    items = list(db.scalars(select(m.Item).where(m.Item.list_id == list_id).order_by(m.Item.position)))
+    items = [item for item in db.scalars(select(m.Item).where(m.Item.list_id == list_id).order_by(m.Item.position))
+             if not item.needs_review]
     return {"id": task_list.id, "name": task_list.name, "category": folder.category, "folder_id": folder.id,
             "raw": "\n".join(i.source for i in items), "items": [item_json(i) for i in items]}
 
@@ -555,3 +558,478 @@ def session_results(session):
     return {"total": len(answers), "correct": sum(a["correct"] for a in answers.values()), "mistakes": mistakes,
             "complete": len(answers) == len(session.items), "profile_id": session.profile_id, "list_id": session.list_id,
             "list_ids": session.context.get("list_ids", [session.list_id]), "category": session.context.get("category")}
+
+
+# ---------------------------------------------------------------------------
+# Telegram students, invitations and homework
+
+def telegram_invite(db, user, create=True):
+    invite = db.scalar(select(m.TelegramInvite).where(m.TelegramInvite.owner_id == user.id))
+    if not invite and create:
+        invite = m.TelegramInvite(owner_id=user.id, token=secrets.token_urlsafe(32))
+        db.add(invite)
+        db.commit()
+    return invite
+
+
+def student_json(student):
+    name = " ".join(p for p in (student.first_name, student.last_name) if p).strip()
+    return {"id": student.id, "telegram_user_id": student.telegram_user_id, "name": name or "Ученик Telegram",
+            "first_name": student.first_name, "last_name": student.last_name, "username": student.username,
+            "avatar_url": student.avatar_url, "created_at": student.created_at, "last_seen_at": student.last_seen_at}
+
+
+def homework_owned(profile_id, user, db):
+    profile = db.get(m.HomeworkProfile, profile_id)
+    if not profile or profile.owner_id != user.id:
+        raise HTTPException(404, "Домашняя группа не найдена.")
+    return profile
+
+
+def telegram_student_owned(student_id, user, db):
+    student = db.get(m.TelegramStudent, student_id)
+    if not student or student.owner_id != user.id:
+        raise HTTPException(404, "Ученик не найден.")
+    return student
+
+
+def homework_assignment_owned(profile_id, list_id, user, db):
+    homework_owned(profile_id, user, db)
+    assignment = db.scalar(select(m.HomeworkAssignment).where(
+        m.HomeworkAssignment.profile_id == profile_id,
+        m.HomeworkAssignment.list_id == list_id,
+    ))
+    if not assignment:
+        raise HTTPException(404, "Список не назначен.")
+    owned_list(list_id, user, db)
+    return assignment
+
+
+def progress_summary(student_id, list_id, db):
+    items = [item for item in db.scalars(select(m.Item).where(m.Item.list_id == list_id).order_by(m.Item.position)) if not item.needs_review]
+    progress = {p.item_id: p for p in db.scalars(select(m.TelegramProgress).where(
+        m.TelegramProgress.student_id == student_id,
+        m.TelegramProgress.item_id.in_([item.id for item in items] or [-1]),
+    ))}
+    correct = sum(bool(progress.get(item.id)) and progress[item.id].correct is True for item in items)
+    mistakes = sum(bool(progress.get(item.id)) and progress[item.id].correct is False for item in items)
+    return {"total": len(items), "correct": correct, "mistakes": mistakes, "remaining": len(items) - correct - mistakes}
+
+
+def assignment_json(assignment, db, include_students=True):
+    task_list, folder = db.execute(select(m.TaskList, m.Folder).join(m.Folder).where(m.TaskList.id == assignment.list_id)).one()
+    total = sum(1 for item in db.scalars(select(m.Item).where(m.Item.list_id == task_list.id)) if not item.needs_review)
+    result = {"id": assignment.id, "list_id": task_list.id, "name": task_list.name, "category": folder.category,
+              "folder": folder.name, "total": total, "created_at": assignment.created_at}
+    if include_students:
+        result["students"] = []
+        students = list(db.scalars(select(m.TelegramStudent).join(m.HomeworkMembership, m.HomeworkMembership.student_id == m.TelegramStudent.id)
+                                   .where(m.HomeworkMembership.profile_id == assignment.profile_id).order_by(m.TelegramStudent.created_at)))
+        for student in students:
+            result["students"].append({"student": student_json(student), **progress_summary(student.id, task_list.id, db)})
+    return result
+
+
+def homework_profile_json(profile, db):
+    students = list(db.scalars(select(m.TelegramStudent).join(m.HomeworkMembership, m.HomeworkMembership.student_id == m.TelegramStudent.id)
+                               .where(m.HomeworkMembership.profile_id == profile.id).order_by(m.TelegramStudent.created_at)))
+    assignments = list(db.scalars(select(m.HomeworkAssignment).where(m.HomeworkAssignment.profile_id == profile.id)
+                                  .order_by(m.HomeworkAssignment.created_at.desc())))
+    return {"id": profile.id, "name": profile.name, "kind": profile.kind, "note": profile.note,
+            "created_at": profile.created_at, "students": [student_json(s) for s in students],
+            "lists": [assignment_json(a, db) for a in assignments]}
+
+
+@app.get("/api/telegram/invite")
+def get_telegram_invite(db: Session = Depends(get_db), user=Depends(auth.current_user)):
+    invite = telegram_invite(db, user)
+    return {"configured": bool(tg.BOT_TOKEN and tg.BOT_USERNAME), "url": tg.invite_url(invite.token),
+            "created_at": invite.created_at}
+
+
+@app.post("/api/telegram/invite/reset")
+def reset_telegram_invite(db: Session = Depends(get_db), user=Depends(auth.current_user)):
+    invite = telegram_invite(db, user, create=False)
+    if invite:
+        invite.token = secrets.token_urlsafe(32)
+        invite.created_at = m.now()
+    else:
+        invite = telegram_invite(db, user)
+    db.commit()
+    return {"configured": bool(tg.BOT_TOKEN and tg.BOT_USERNAME), "url": tg.invite_url(invite.token),
+            "created_at": invite.created_at}
+
+
+@app.get("/api/telegram/students")
+def telegram_students(db: Session = Depends(get_db), user=Depends(auth.current_user)):
+    return [student_json(student) for student in db.scalars(select(m.TelegramStudent).where(
+        m.TelegramStudent.owner_id == user.id, m.TelegramStudent.blocked.is_(False)).order_by(m.TelegramStudent.created_at.desc()))]
+
+
+@app.get("/api/telegram/students/avatar/{telegram_user_id}")
+def telegram_student_avatar(telegram_user_id: str, sig: str = ""):
+    """Proxy Telegram's image without exposing the bot token to a browser."""
+    return tg.avatar_response(telegram_user_id, sig)
+
+
+@app.delete("/api/telegram/students/{student_id}", status_code=204)
+def remove_telegram_student(student_id: int, db: Session = Depends(get_db), user=Depends(auth.current_user)):
+    student = telegram_student_owned(student_id, user, db)
+    student.blocked = True
+    invite = telegram_invite(db, user)
+    student.blocked_invite_token = invite.token
+    db.execute(delete(m.HomeworkMembership).where(m.HomeworkMembership.student_id == student.id))
+    db.commit()
+
+
+@app.post("/api/telegram/webhook")
+async def telegram_webhook(request: Request, db: Session = Depends(get_db)):
+    if tg.WEBHOOK_SECRET and request.headers.get("X-Telegram-Bot-Api-Secret-Token") != tg.WEBHOOK_SECRET:
+        raise HTTPException(403, "Недействительный секрет webhook.")
+    try:
+        update = await request.json()
+    except ValueError:
+        raise HTTPException(400, "Некорректное обновление Telegram.")
+    tg.handle_update(update, db)
+    return {"ok": True}
+
+
+@app.get("/api/homework")
+def homework_profiles(db: Session = Depends(get_db), user=Depends(auth.current_user)):
+    return [homework_profile_json(profile, db) for profile in db.scalars(select(m.HomeworkProfile).where(
+        m.HomeworkProfile.owner_id == user.id).order_by(m.HomeworkProfile.created_at.desc()))]
+
+
+@app.post("/api/homework", status_code=201)
+def create_homework_profile(data: s.HomeworkProfileInput, db: Session = Depends(get_db), user=Depends(auth.current_user)):
+    profile = m.HomeworkProfile(owner_id=user.id, **data.model_dump())
+    db.add(profile)
+    db.commit()
+    return {"id": profile.id}
+
+
+@app.put("/api/homework/{profile_id}")
+def update_homework_profile(profile_id: int, data: s.HomeworkProfileInput, db: Session = Depends(get_db), user=Depends(auth.current_user)):
+    profile = homework_owned(profile_id, user, db)
+    for key, value in data.model_dump().items():
+        setattr(profile, key, value)
+    db.commit()
+    return {"id": profile.id}
+
+
+@app.delete("/api/homework/{profile_id}", status_code=204)
+def delete_homework_profile(profile_id: int, db: Session = Depends(get_db), user=Depends(auth.current_user)):
+    db.delete(homework_owned(profile_id, user, db))
+    db.commit()
+
+
+@app.post("/api/homework/{profile_id}/students", status_code=201)
+def bind_homework_student(profile_id: int, data: s.StudentBindingInput, db: Session = Depends(get_db), user=Depends(auth.current_user)):
+    homework_owned(profile_id, user, db)
+    telegram_student_owned(data.student_id, user, db)
+    if db.scalar(select(m.HomeworkMembership.id).where(m.HomeworkMembership.profile_id == profile_id,
+                                                       m.HomeworkMembership.student_id == data.student_id)):
+        raise HTTPException(409, "Ученик уже добавлен.")
+    db.add(m.HomeworkMembership(profile_id=profile_id, student_id=data.student_id))
+    db.commit()
+    return {"ok": True}
+
+
+@app.delete("/api/homework/{profile_id}/students/{student_id}", status_code=204)
+def unbind_homework_student(profile_id: int, student_id: int, db: Session = Depends(get_db), user=Depends(auth.current_user)):
+    homework_owned(profile_id, user, db)
+    telegram_student_owned(student_id, user, db)
+    db.execute(delete(m.HomeworkMembership).where(m.HomeworkMembership.profile_id == profile_id,
+                                                   m.HomeworkMembership.student_id == student_id))
+    db.commit()
+
+
+@app.post("/api/homework/{profile_id}/lists", status_code=201)
+def assign_homework_list(profile_id: int, data: s.HomeworkListInput, db: Session = Depends(get_db), user=Depends(auth.current_user)):
+    homework_owned(profile_id, user, db)
+    owned_list(data.list_id, user, db)
+    if db.scalar(select(m.HomeworkAssignment.id).where(m.HomeworkAssignment.profile_id == profile_id,
+                                                       m.HomeworkAssignment.list_id == data.list_id)):
+        raise HTTPException(409, "Список уже назначен.")
+    db.add(m.HomeworkAssignment(profile_id=profile_id, list_id=data.list_id))
+    db.commit()
+    return {"ok": True}
+
+
+@app.delete("/api/homework/{profile_id}/lists/{list_id}", status_code=204)
+def remove_homework_list(profile_id: int, list_id: int, db: Session = Depends(get_db), user=Depends(auth.current_user)):
+    assignment = homework_assignment_owned(profile_id, list_id, user, db)
+    db.delete(assignment)
+    db.commit()
+
+
+@app.get("/api/homework/{profile_id}/lists/{list_id}/progress")
+def homework_list_progress(profile_id: int, list_id: int, db: Session = Depends(get_db), user=Depends(auth.current_user)):
+    assignment = homework_assignment_owned(profile_id, list_id, user, db)
+    items = [item for item in db.scalars(select(m.Item).where(m.Item.list_id == list_id).order_by(m.Item.position))
+             if not item.needs_review]
+    members = list(db.scalars(select(m.TelegramStudent).join(m.HomeworkMembership, m.HomeworkMembership.student_id == m.TelegramStudent.id)
+                             .where(m.HomeworkMembership.profile_id == profile_id)))
+    result = {"assignment": assignment_json(assignment, db, include_students=False), "students": []}
+    for student in members:
+        progress = {p.item_id: p for p in db.scalars(select(m.TelegramProgress).where(
+            m.TelegramProgress.student_id == student.id,
+            m.TelegramProgress.item_id.in_([item.id for item in items] or [-1]),
+        ))}
+        result["students"].append({"student": student_json(student), **progress_summary(student.id, list_id, db), "items": [
+            {**item_json(item), "status": "correct" if progress.get(item.id) and progress[item.id].correct else
+             "mistake" if progress.get(item.id) else "new"} for item in items
+        ]})
+    return result
+
+
+def normalize_yo(value):
+    if isinstance(value, str):
+        return value.translate(str.maketrans("ёЁ", "еЕ"))
+    if isinstance(value, list):
+        return [normalize_yo(v) for v in value]
+    if isinstance(value, dict):
+        return {key: normalize_yo(value) for key, value in value.items()}
+    return value
+
+
+def telegram_public_item(snapshot):
+    data = snapshot.get("public_data") or normalize_yo(snapshot["data"])
+    category = snapshot["category"]
+    if category == "stress":
+        return {"key": snapshot["key"], "id": snapshot["id"], "word": data["word"],
+                "explanation": data.get("explanation", ""), "layout": task_layout(normalize_yo(snapshot["source"]), data)}
+    return {"key": snapshot["key"], "id": snapshot["id"], "parts": data["parts"],
+            "explanation": data.get("explanation", ""), "layout": task_layout(normalize_yo(snapshot["source"]), data)}
+
+
+def telegram_public_data(data, category):
+    data = normalize_yo(data)
+    if category == "stress":
+        return data
+    parts = []
+    for part in data["parts"]:
+        if "text" in part:
+            parts.append(part)
+        else:
+            options = part["options"][:]
+            random.SystemRandom().shuffle(options)
+            parts.append({"hint": part["hint"], "options": options})
+    return {"parts": parts, "explanation": data.get("explanation", "")}
+
+
+def telegram_display_source(source, category):
+    """Return a student-safe label for the word details screen.
+
+    The imported source contains every answer option, including the correct
+    one.  Details only need to identify the task, so annotations and answer
+    lists are replaced with a neutral placeholder before they leave the API.
+    """
+    display = re.sub(r"\[[^\[\]]*\]", "", source)
+    if category != "stress":
+        display = re.sub(r"\([^()]*\)", "___", display)
+    return normalize_yo(display).strip()
+
+
+def telegram_student_assignment(student_id, assignment_id, db):
+    assignment = db.get(m.HomeworkAssignment, assignment_id)
+    if not assignment or not db.scalar(select(m.HomeworkMembership.id).where(
+            m.HomeworkMembership.profile_id == assignment.profile_id, m.HomeworkMembership.student_id == student_id)):
+        raise HTTPException(404, "Задание не найдено.")
+    return assignment
+
+
+def telegram_assignment_json(student_id, assignment, db, include_items=False):
+    task_list, folder = db.execute(select(m.TaskList, m.Folder).join(m.Folder).where(m.TaskList.id == assignment.list_id)).one()
+    result = {**assignment_json(assignment, db, include_students=False), **progress_summary(student_id, task_list.id, db)}
+    if include_items:
+        items = [item for item in db.scalars(select(m.Item).where(m.Item.list_id == task_list.id).order_by(m.Item.position)) if not item.needs_review]
+        progress = {p.item_id: p for p in db.scalars(select(m.TelegramProgress).where(
+            m.TelegramProgress.student_id == student_id,
+            m.TelegramProgress.item_id.in_([item.id for item in items] or [-1]),
+        ))}
+        # Details are intentionally safe for a student: show the source word
+        # and its state, but do not send structured answers/solutions.
+        result["items"] = [{"id": item.id, "source": telegram_display_source(item.source, folder.category),
+                            "display": telegram_display_source(item.source, folder.category),
+                            "status": "correct" if progress.get(item.id) and progress[item.id].correct else
+                            "mistake" if progress.get(item.id) else "new"} for item in items]
+    return result
+
+
+def telegram_queue(student_id, assignment, db):
+    items = [item for item in db.scalars(select(m.Item).where(m.Item.list_id == assignment.list_id).order_by(m.Item.position)) if not item.needs_review]
+    progress = {p.item_id: p for p in db.scalars(select(m.TelegramProgress).where(
+        m.TelegramProgress.student_id == student_id,
+        m.TelegramProgress.item_id.in_([item.id for item in items] or [-1]),
+    ))}
+    unseen = [item for item in items if item.id not in progress]
+    mistakes = [item for item in items if item.id in progress and not progress[item.id].correct]
+    random.SystemRandom().shuffle(unseen)
+    random.SystemRandom().shuffle(mistakes)
+    # Distribute previously missed words through the new words instead of
+    # placing all of them in a discouraging block at the end.
+    queue = []
+    total_mistakes = len(mistakes)
+    for index, item in enumerate(unseen):
+        queue.append(item)
+        target = round((index + 1) * total_mistakes / max(1, len(unseen)))
+        while len(mistakes) > total_mistakes - target:
+            queue.append(mistakes.pop(0))
+    queue.extend(mistakes)
+    return queue
+
+
+def telegram_session_json(session, db):
+    current = session.items[session.cursor] if session.cursor < len(session.items) else None
+    choices = session.answers.get(f"partial:{current['key']}", []) if current else []
+    feedback = session.answers.get(current["key"]) if current else None
+    if choices and not feedback:
+        payload = normalize_yo(current["data"])
+        correct = [payload["stress"]] if "word" in payload else [normalize_yo(p["correct"]) for p in payload["parts"] if "options" in p]
+        checks = [normalize_yo(a) == b for a, b in zip(choices, correct)]
+        feedback = {"complete": False, "correct": all(checks), "results": checks,
+                    "correct_answers": correct[:len(choices)]}
+    items = [telegram_public_item(item) for item in session.items]
+    assignment = db.get(m.HomeworkAssignment, session.assignment_id)
+    completed = [value for key, value in session.answers.items() if not key.startswith("partial:")]
+    return {"id": session.id, "status": session.status, "category": session.items[0]["category"] if session.items else None,
+            "name": db.get(m.TaskList, assignment.list_id).name if assignment else "Домашнее задание",
+            "assignment_id": session.assignment_id, "items": items, "index": session.cursor,
+            "choices": choices, "feedback": feedback,
+            "answered": sum(not key.startswith("partial:") for key in session.answers),
+            "round_correct": sum(value.get("correct", False) for value in completed),
+            "round_mistakes": sum(not value.get("correct", False) for value in completed),
+            "round_answered": len(completed),
+            "round_total": len(session.items),
+            "progress": telegram_assignment_json(session.student_id, assignment, db) if assignment else {}}
+
+
+def mini_student_from_request(request, db):
+    return tg.mini_student(request, db)
+
+
+@app.get("/api/telegram/me")
+def telegram_me(request: Request, db: Session = Depends(get_db)):
+    student = mini_student_from_request(request, db)
+    assignments = list(db.scalars(select(m.HomeworkAssignment).join(m.HomeworkMembership, m.HomeworkMembership.profile_id == m.HomeworkAssignment.profile_id)
+                                 .where(m.HomeworkMembership.student_id == student.id)
+                                 .order_by(m.HomeworkAssignment.created_at.desc())))
+    return {"student": student_json(student), "assignments": [telegram_assignment_json(student.id, a, db) for a in assignments]}
+
+
+@app.get("/api/telegram/assignments/{assignment_id}")
+def telegram_assignment(assignment_id: int, request: Request, db: Session = Depends(get_db)):
+    student = mini_student_from_request(request, db)
+    assignment = telegram_student_assignment(student.id, assignment_id, db)
+    return telegram_assignment_json(student.id, assignment, db, include_items=True)
+
+
+@app.post("/api/telegram/assignments/{assignment_id}/sessions", status_code=201)
+def create_telegram_session(assignment_id: int, request: Request, db: Session = Depends(get_db)):
+    student = mini_student_from_request(request, db)
+    assignment = telegram_student_assignment(student.id, assignment_id, db)
+    active = db.scalar(select(m.TelegramTrainingSession).where(
+        m.TelegramTrainingSession.student_id == student.id,
+        m.TelegramTrainingSession.assignment_id == assignment_id,
+        m.TelegramTrainingSession.status == "active",
+    ).order_by(m.TelegramTrainingSession.created_at.desc()))
+    if active:
+        return telegram_session_json(active, db)
+    queue = telegram_queue(student.id, assignment, db)
+    if not queue:
+        raise HTTPException(409, "Список уже завершён.")
+    task_list, folder = db.execute(select(m.TaskList, m.Folder).join(m.Folder).where(m.TaskList.id == assignment.list_id)).one()
+    snapshots = [{"key": secrets.token_urlsafe(9), "id": item.id, "list_id": item.list_id,
+                  "data": item.data, "public_data": telegram_public_data(item.data, folder.category),
+                  "source": item.source, "category": folder.category} for item in queue]
+    session = m.TelegramTrainingSession(id=secrets.token_urlsafe(24), student_id=student.id,
+                                        assignment_id=assignment_id, items=snapshots, answers={})
+    db.add(session)
+    db.commit()
+    return telegram_session_json(session, db)
+
+
+def telegram_owned_session(session_id, request, db):
+    student = mini_student_from_request(request, db)
+    session = db.get(m.TelegramTrainingSession, session_id)
+    if not session or session.student_id != student.id:
+        raise HTTPException(404, "Тренировка не найдена.")
+    return session
+
+
+@app.get("/api/telegram/sessions/{session_id}")
+def get_telegram_session(session_id: str, request: Request, db: Session = Depends(get_db)):
+    return telegram_session_json(telegram_owned_session(session_id, request, db), db)
+
+
+@app.post("/api/telegram/sessions/{session_id}/answers")
+def answer_telegram_session(session_id: str, data: s.TelegramAnswerInput, request: Request, db: Session = Depends(get_db)):
+    session = telegram_owned_session(session_id, request, db)
+    if session.status != "active":
+        raise HTTPException(409, "Тренировка уже завершена.")
+    if data.item_key in session.answers:
+        return session.answers[data.item_key]
+    snapshot = next((item for item in session.items if item["key"] == data.item_key), None)
+    if not snapshot:
+        raise HTTPException(422, "Задание не входит в тренировку.")
+    payload = snapshot["data"]
+    normalized_payload = normalize_yo(payload)
+    if "word" in payload:
+        choice = data.choices[0]
+        if not isinstance(choice, int) or choice < 0 or choice >= len(payload["word"]) or payload["word"][choice].lower() not in "аеёиоуыэюя":
+            raise HTTPException(422, "Выберите гласную.")
+        correct_answers = [payload["stress"]]
+    else:
+        gaps = [part for part in payload["parts"] if "options" in part]
+        if len(data.choices) > len(gaps):
+            raise HTTPException(422, "Слишком много ответов.")
+        if any(normalize_yo(choice) not in [normalize_yo(option) for option in gaps[i]["options"]]
+               for i, choice in enumerate(data.choices)):
+            raise HTTPException(422, "Неизвестный вариант ответа.")
+        correct_answers = [part["correct"] for part in gaps]
+    key = f"partial:{data.item_key}"
+    previous = session.answers.get(key, [])
+    if data.choices[:len(previous)] != previous:
+        raise HTTPException(409, "Нельзя изменить уже данный ответ.")
+    results = [normalize_yo(choice) == normalize_yo(correct) for choice, correct in zip(data.choices, correct_answers)]
+    complete = len(data.choices) == len(correct_answers)
+    result = {"correct": all(results), "results": results,
+              "correct_answers": normalize_yo(correct_answers[:len(data.choices)]), "complete": complete}
+    answers = dict(session.answers)
+    answers[key] = data.choices
+    if complete:
+        result["solution"] = normalize_yo(solution(payload))
+        answers[data.item_key] = result
+        progress = db.scalar(select(m.TelegramProgress).where(m.TelegramProgress.student_id == session.student_id,
+                                                             m.TelegramProgress.item_id == snapshot["id"]))
+        if progress:
+            progress.correct = all(results)
+            progress.attempts += 1
+            progress.updated_at = m.now()
+        else:
+            db.add(m.TelegramProgress(student_id=session.student_id, item_id=snapshot["id"], correct=all(results)))
+    session.answers = answers
+    db.commit()
+    return result
+
+
+@app.post("/api/telegram/sessions/{session_id}/advance")
+def advance_telegram_session(session_id: str, data: s.TelegramAdvanceInput, request: Request, db: Session = Depends(get_db)):
+    session = telegram_owned_session(session_id, request, db)
+    if session.items[session.cursor]["key"] != data.item_key or data.item_key not in session.answers:
+        raise HTTPException(409, "Сначала ответьте на текущее задание.")
+    if session.cursor + 1 < len(session.items):
+        session.cursor += 1
+    else:
+        session.status = "finished"
+    db.commit()
+    return telegram_session_json(session, db)
+
+
+@app.post("/api/telegram/sessions/{session_id}/finish")
+def finish_telegram_session(session_id: str, request: Request, db: Session = Depends(get_db)):
+    session = telegram_owned_session(session_id, request, db)
+    session.status = "finished"
+    db.commit()
+    return telegram_session_json(session, db)

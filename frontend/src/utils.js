@@ -5,6 +5,7 @@ export const categories = [
 ]
 export const categoryById = id => categories.find(c => c.id === id) || categories[0]
 export const vowels = 'аеёиоуыэюя'
+export const displayText = value => typeof value === 'string' ? value.replaceAll('ё', 'е').replaceAll('Ё', 'Е') : value
 export const displayOption = value => value === '' ? '∅' : value === ' ' ? '␣' : value
 export const normalizeOption = value => value && /^\s+$/.test(value) ? ' ' : value.trim()
 // Layout references keep annotations out of answers and preserve letter/gap

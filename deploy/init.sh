@@ -14,6 +14,11 @@ APP_PORT=8080
 COOKIE_SECURE=false
 LOCAL_UID=$(id -u)
 LOCAL_GID=$(id -g)
+# Telegram: set these values before configuring the webhook.
+# TELEGRAM_BOT_TOKEN=
+# TELEGRAM_BOT_USERNAME=
+# TELEGRAM_WEBAPP_URL=https://your-domain.example/mini-app
+# TELEGRAM_WEBHOOK_SECRET=
 EOF
     printf '%s\n' 'Created .env with a random JWT secret.'
 fi
