@@ -3,7 +3,7 @@ import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 defineProps({ title: String, subtitle: String, wide: Boolean })
 const emit = defineEmits(['close'])
 const dialog = ref(null)
-const previousFocus = document.activeElement
+const previousFocus = typeof document !== 'undefined' ? document.activeElement : null
 function keydown(e) {
   if (e.key === 'Escape') emit('close')
   if (e.key !== 'Tab') return

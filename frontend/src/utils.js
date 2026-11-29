@@ -84,3 +84,7 @@ export function taskLabel(count) {
   const n = count % 100
   return n >= 11 && n <= 14 ? 'заданий' : count % 10 === 1 ? 'задание' : count % 10 >= 2 && count % 10 <= 4 ? 'задания' : 'заданий'
 }
+export function listLabel(count) {
+  const n = count % 100
+  return n >= 11 && n <= 14 ? 'списков' : count % 10 === 1 ? 'список' : count % 10 >= 2 && count % 10 <= 4 ? 'списка' : 'списков'
+}

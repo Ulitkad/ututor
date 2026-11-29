@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { api } from '../api'
 import { useUI } from '../stores/ui'
 import Modal from '../components/Modal.vue'
@@ -9,16 +9,59 @@ import { initials } from '../utils'
 
 const ui = useUI()
 const students = ref([]), invite = ref(null), loading = ref(true), error = ref('')
-const inviteOpen = ref(false), resetConfirm = ref(false), kickTarget = ref(null), copied = ref(false), busy = ref(false)
+const inviteOpen = ref(false), resetConfirm = ref(false), kickTarget = ref(null), copied = ref(false)
 const hasStudents = computed(() => students.value.length > 0)
+let pollTimer = null
+let syncing = false
+let syncSeq = 0
 
 async function load() {
+  const seq = ++syncSeq
   loading.value = true; error.value = ''
-  try { [students.value, invite.value] = await Promise.all([api('/telegram/students'), api('/telegram/invite')]); invite.value.reset = false }
-  catch (e) { error.value = e.message }
+  try {
+    const [studentList, inviteData] = await Promise.all([api('/telegram/students'), api('/telegram/invite')])
+    if (seq === syncSeq) {
+      students.value = studentList
+      invite.value = { ...inviteData, reset: false }
+    }
+  } catch (e) { error.value = e.message }
   finally { loading.value = false }
 }
-onMounted(load)
+
+async function refreshStudents() {
+  if (syncing || loading.value || document.hidden) return
+  syncing = true
+  const seq = ++syncSeq
+  try {
+    const fresh = await api('/telegram/students')
+    if (seq === syncSeq) {
+      students.value = fresh
+      error.value = ''
+    }
+  } catch {
+    // Keep existing UI undisturbed on transient background poll failures.
+  } finally {
+    syncing = false
+  }
+}
+
+function onVisibilityOrFocus() {
+  if (!document.hidden) refreshStudents()
+}
+
+onMounted(() => {
+  load()
+  pollTimer = setInterval(refreshStudents, 2000)
+  document.addEventListener('visibilitychange', onVisibilityOrFocus)
+  window.addEventListener('focus', onVisibilityOrFocus)
+})
+
+onBeforeUnmount(() => {
+  clearInterval(pollTimer)
+  document.removeEventListener('visibilitychange', onVisibilityOrFocus)
+  window.removeEventListener('focus', onVisibilityOrFocus)
+})
+
 function showInvite() { copied.value = false; inviteOpen.value = true }
 async function copyInvite() {
   try { await navigator.clipboard.writeText(invite.value.url); copied.value = true; ui.notify('Ссылка скопирована') }
@@ -29,8 +72,15 @@ async function resetInvite(done) {
   catch (e) { ui.notify(e.message, 'error'); done?.() }
 }
 async function kick(done) {
-  try { await api(`/telegram/students/${kickTarget.value.id}`, { method: 'DELETE' }); students.value = students.value.filter(s => s.id !== kickTarget.value.id); kickTarget.value = null; ui.notify('Ученик удалён'); done?.() }
-  catch (e) { ui.notify(e.message, 'error'); done?.() }
+  try {
+    const removedId = kickTarget.value.id
+    await api(`/telegram/students/${removedId}`, { method: 'DELETE' })
+    syncSeq++
+    students.value = students.value.filter(s => s.id !== removedId)
+    kickTarget.value = null
+    ui.notify('Ученик удалён')
+    done?.()
+  } catch (e) { ui.notify(e.message, 'error'); done?.() }
 }
 function displayName(student) { return student.name || 'Ученик Telegram' }
 </script>

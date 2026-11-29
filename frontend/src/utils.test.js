@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { addRandom, displayOption, duplicateRowIndexes, importPrompt, normalizeOption, percentage, serializeTask, shuffle, stressLetters, taskEditor, taskLabel, taskSegments } from './utils'
+import { addRandom, displayOption, duplicateRowIndexes, importPrompt, listLabel, normalizeOption, percentage, serializeTask, shuffle, stressLetters, taskEditor, taskLabel, taskSegments } from './utils'
 
 describe('training helpers', () => {
   it('adds random unselected tasks without dropping existing selection', () => {
@@ -39,6 +39,7 @@ describe('training helpers', () => {
     expect(percentage(0, 0)).toBe(0)
     expect(percentage(42, 120)).toBe(35)
     expect([1, 2, 11, 21, 24].map(taskLabel)).toEqual(['задание', 'задания', 'заданий', 'задание', 'задания'])
+    expect([1, 2, 5, 11, 21, 23].map(listLabel)).toEqual(['список', 'списка', 'списков', 'списков', 'список', 'списка'])
   })
 })
 

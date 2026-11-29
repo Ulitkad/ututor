@@ -4,11 +4,11 @@ import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api'
 import { categories, categoryById, initials, percentage } from '../utils'
 import { useUI } from '../stores/ui'
-import Modal from '../components/Modal.vue'
 import ProfileForm from '../components/ProfileForm.vue'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 import EmptyState from '../components/EmptyState.vue'
 import TaskSelection from '../components/TaskSelection.vue'
+import ListPickerModal from '../components/ListPickerModal.vue'
 import { useTraining } from '../stores/training'
 const route = useRoute(), router = useRouter(), ui = useUI(), id = Number(route.params.id)
 const profile = ref(null), loading = ref(true), error = ref(''), category = ref(categories.some(c => c.id === route.query.category) ? route.query.category : 'stress'), editing = ref(false), confirmation = ref(null), selecting = ref(null)
@@ -26,24 +26,20 @@ async function resumeTraining(sessionId) {
   try { await training.resume(sessionId); router.push({ path: '/training', query: { session: training.session.id } }) }
   catch (e) { error.value = e.message } finally { busy.value = false }
 }
-const attaching = ref(false), library = ref({ folders: [], lists: [] }), attachLoading = ref(false), busy = ref(false), attachSearch = ref(''), attachIds = ref(new Set())
+const attaching = ref(false), library = ref({ folders: [], lists: [] }), attachLoading = ref(false), busy = ref(false)
 const lists = computed(() => profile.value?.lists.filter(l => l.category === category.value) || [])
 const total = computed(() => lists.value.reduce((a, l) => a + l.total, 0)), correct = computed(() => lists.value.reduce((a, l) => a + l.correct, 0))
-const attachable = computed(() => {
-  const folderIds = library.value.folders.filter(f => f.category === category.value).map(f => f.id)
-  return library.value.lists.filter(l => folderIds.includes(l.folder_id) && !profile.value?.lists.some(p => p.id === l.id) && l.name.toLowerCase().includes(attachSearch.value.toLowerCase()))
-})
 async function load() { error.value = ''; try { profile.value = await api(`/profiles/${id}`) } catch (e) { error.value = e.message } finally { loading.value = false } }
 onMounted(load)
 async function openAttach() {
-  attaching.value = true; attachLoading.value = true; attachIds.value = new Set(); attachSearch.value = ''; error.value = ''
+  attaching.value = true; attachLoading.value = true; error.value = ''
   try { library.value = await api('/library') } catch (e) { ui.notify(e.message, 'error'); attaching.value = false } finally { attachLoading.value = false }
 }
-function toggleAttach(itemId) { const ids = new Set(attachIds.value); ids.has(itemId) ? ids.delete(itemId) : ids.add(itemId); attachIds.value = ids }
-async function attach() {
+async function attach(listIds) {
+  if (!listIds.length) return
   busy.value = true
   try {
-    for (const listId of attachIds.value) await api(`/profiles/${id}/lists`, { method: 'POST', body: { list_id: listId } })
+    for (const listId of listIds) await api(`/profiles/${id}/lists`, { method: 'POST', body: { list_id: listId } })
     attaching.value = false; await load(); ui.notify('Списки прикреплены к профилю')
   } catch (e) { ui.notify(e.message, 'error'); await load() } finally { busy.value = false }
 }
@@ -80,7 +76,20 @@ async function confirmed(done) {
     </div><EmptyState v-else icon="BookOpen" title="Добавим немного практики?" :text="`Прикрепите списки из раздела «${categoryById(category).name}», чтобы начать тренировку и отслеживать прогресс.`" action="Выбрать списки из базы" @action="openAttach" />
   </section>
   <ProfileForm v-if="editing" :profile="profile" @close="editing = false" @saved="editing = false; load()" />
-  <Modal v-if="attaching" title="Выберите списки из базы" :subtitle="categoryById(category).name" @close="!busy && (attaching = false)"><div class="modal-body"><div class="search-field attach-search"><Icon name="Search" :size="15" /><input v-model="attachSearch" placeholder="Поиск по названию…" aria-label="Поиск списков" /></div><div v-if="attachLoading" class="loading"><Icon name="LoaderCircle" class="spin" /></div><div v-else-if="attachable.length" class="attach-options"><label v-for="list in attachable" :key="list.id"><input type="checkbox" :checked="attachIds.has(list.id)" :disabled="busy" @change="toggleAttach(list.id)" /><div><strong>{{ list.name }}</strong><p>{{ library.folders.find(f => f.id === list.folder_id)?.name }} · {{ list.count }} заданий</p></div></label></div><EmptyState v-else icon="FileText" title="Пока нет доступных списков" text="Создайте список в базе заданий или выберите другой раздел. Уже прикреплённые списки здесь не показываются." /><RouterLink to="/library" class="text-xs text-sky-600 inline-flex gap-2 items-center mt-4" @click="attaching = false">Перейти в базу заданий<Icon name="ArrowUpRight" :size="13" /></RouterLink></div><footer class="modal-footer"><button class="btn secondary" :disabled="busy" @click="attaching = false">Отмена</button><button class="btn primary" :disabled="busy || !attachIds.size" @click="attach"><Icon :name="busy ? 'LoaderCircle' : 'Plus'" :class="{ spin: busy }" :size="16" />Прикрепить · {{ attachIds.size }}</button></footer></Modal>
+  <ListPickerModal
+    v-if="attaching && profile"
+    title="Выберите списки из базы"
+    :subtitle="profile.name"
+    :folders="library.folders"
+    :lists="library.lists"
+    :excluded-ids="profile.lists.map(item => item.id)"
+    :initial-category="category"
+    :loading="attachLoading"
+    :busy="busy"
+    action-label="Прикрепить"
+    @close="!busy && (attaching = false)"
+    @submit="attach"
+  />
   <ConfirmDialog v-if="confirmation" :title="confirmation.title" :message="confirmation.message" :action="confirmation.action" @close="confirmation = null" @confirm="confirmed" />
   <TaskSelection v-if="selecting" :profile-id="id" :list="selecting" :lists="selectedLists" @close="selecting = null" />
 </template>
