@@ -65,3 +65,25 @@ def test_active_session_locks_migrated_from_profile_to_lists(tmp_path):
         migrate(engine, db)
         assert len(list(db.scalars(select(m.TrainingListLock)))) == 2  # Backfill is one-time.
     engine.dispose()
+
+
+def test_telegram_progress_wrong_attempts_upgrade(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'telegram_legacy.db'}")
+    with engine.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE telegram_progress ("
+            "id INTEGER PRIMARY KEY, student_id INTEGER NOT NULL, item_id INTEGER NOT NULL, "
+            "correct BOOLEAN NOT NULL, attempts INTEGER NOT NULL DEFAULT 1, updated_at DATETIME)"
+        ))
+        conn.execute(text("INSERT INTO telegram_progress (id, student_id, item_id, correct, attempts) VALUES (1, 1, 10, 1, 1)"))
+        conn.execute(text("INSERT INTO telegram_progress (id, student_id, item_id, correct, attempts) VALUES (2, 1, 11, 1, 3)"))
+        conn.execute(text("INSERT INTO telegram_progress (id, student_id, item_id, correct, attempts) VALUES (3, 1, 12, 0, 2)"))
+    Base.metadata.create_all(engine)
+    with Session(engine) as db:
+        migrate(engine, db)
+        rows = db.execute(text("SELECT item_id, wrong_attempts FROM telegram_progress ORDER BY item_id")).all()
+        assert rows == [(10, 0), (11, 2), (12, 2)]
+        migrate(engine, db)
+        rows_after = db.execute(text("SELECT item_id, wrong_attempts FROM telegram_progress ORDER BY item_id")).all()
+        assert rows_after == [(10, 0), (11, 2), (12, 2)]
+    engine.dispose()

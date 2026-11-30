@@ -166,6 +166,7 @@ class TelegramProgress(Base):
     item_id: Mapped[int] = mapped_column(ForeignKey("items.id", ondelete="CASCADE"), index=True)
     correct: Mapped[bool]
     attempts: Mapped[int] = mapped_column(default=1)
+    wrong_attempts: Mapped[int] = mapped_column(default=0)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
 
 

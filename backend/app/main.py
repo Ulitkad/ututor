@@ -605,15 +605,98 @@ def homework_assignment_owned(profile_id, list_id, user, db):
     return assignment
 
 
-def progress_summary(student_id, list_id, db):
+def student_list_stats(items, progress, include_items=False):
+    correct = sum(bool(progress.get(item.id)) and progress[item.id].correct is True for item in items)
+    fixed = sum(
+        bool(progress.get(item.id)) and progress[item.id].correct is True and (progress[item.id].wrong_attempts or 0) > 0
+        for item in items
+    )
+    mistakes = sum(bool(progress.get(item.id)) and progress[item.id].correct is False for item in items)
+    summary = {
+        "total": len(items),
+        "correct": correct,
+        "clean": correct - fixed,
+        "fixed": fixed,
+        "mistakes": mistakes,
+        "with_mistakes": fixed + mistakes,
+        "remaining": len(items) - correct - mistakes,
+    }
+    if not include_items:
+        return summary
+    rows = []
+    for item in items:
+        entry = progress.get(item.id)
+        wrong_attempts = ((entry.wrong_attempts or 0) if entry.correct else max(1, entry.wrong_attempts or 0)) if entry else 0
+        status = ("fixed" if wrong_attempts > 0 else "correct") if entry and entry.correct else "mistake" if entry else "new"
+        rows.append({
+            **item_json(item),
+            "status": status,
+            "attempts": entry.attempts if entry else 0,
+            "wrong_attempts": wrong_attempts,
+            "updated_at": entry.updated_at if entry else None,
+        })
+    return {**summary, "items": rows}
+
+
+def progress_summary(student_id, list_id, db, include_items=False):
     items = [item for item in db.scalars(select(m.Item).where(m.Item.list_id == list_id).order_by(m.Item.position)) if not item.needs_review]
     progress = {p.item_id: p for p in db.scalars(select(m.TelegramProgress).where(
         m.TelegramProgress.student_id == student_id,
         m.TelegramProgress.item_id.in_([item.id for item in items] or [-1]),
     ))}
-    correct = sum(bool(progress.get(item.id)) and progress[item.id].correct is True for item in items)
-    mistakes = sum(bool(progress.get(item.id)) and progress[item.id].correct is False for item in items)
-    return {"total": len(items), "correct": correct, "mistakes": mistakes, "remaining": len(items) - correct - mistakes}
+    return student_list_stats(items, progress, include_items=include_items)
+
+
+def students_overview_json(students, user, db):
+    if not students:
+        return []
+    student_ids = [s.id for s in students]
+    memberships = db.execute(
+        select(m.HomeworkMembership.student_id, m.HomeworkProfile)
+        .join(m.HomeworkProfile, m.HomeworkProfile.id == m.HomeworkMembership.profile_id)
+        .where(m.HomeworkProfile.owner_id == user.id, m.HomeworkMembership.student_id.in_(student_ids))
+        .order_by(m.HomeworkProfile.created_at.desc())
+    ).all()
+    groups_by_student = defaultdict(list)
+    profile_ids = set()
+    for sid, profile in memberships:
+        groups_by_student[sid].append({"id": profile.id, "name": profile.name, "kind": profile.kind})
+        profile_ids.add(profile.id)
+    assignments = list(db.scalars(select(m.HomeworkAssignment).where(
+        m.HomeworkAssignment.profile_id.in_(profile_ids or {-1})
+    )))
+    lists_by_profile = defaultdict(list)
+    list_ids = set()
+    for a in assignments:
+        lists_by_profile[a.profile_id].append(a.list_id)
+        list_ids.add(a.list_id)
+    items_by_list = defaultdict(list)
+    all_item_ids = []
+    for item in db.scalars(select(m.Item).where(m.Item.list_id.in_(list_ids or {-1})).order_by(m.Item.position)):
+        if not item.needs_review:
+            items_by_list[item.list_id].append(item)
+            all_item_ids.append(item.id)
+    progress_by_student = defaultdict(dict)
+    for p in db.scalars(select(m.TelegramProgress).where(
+        m.TelegramProgress.student_id.in_(student_ids),
+        m.TelegramProgress.item_id.in_(all_item_ids or [-1]),
+    )):
+        progress_by_student[p.student_id][p.item_id] = p
+    output = []
+    for student in students:
+        assigned_list_ids = list(dict.fromkeys(
+            lid for g in groups_by_student[student.id] for lid in lists_by_profile[g["id"]]
+        ))
+        totals = {"lists_total": len(assigned_list_ids), "lists_completed": 0, "total": 0,
+                  "correct": 0, "clean": 0, "fixed": 0, "mistakes": 0, "with_mistakes": 0, "remaining": 0}
+        for lid in assigned_list_ids:
+            stats = student_list_stats(items_by_list[lid], progress_by_student[student.id])
+            if stats["total"] > 0 and stats["correct"] == stats["total"]:
+                totals["lists_completed"] += 1
+            for key in ("total", "correct", "clean", "fixed", "mistakes", "with_mistakes", "remaining"):
+                totals[key] += stats[key]
+        output.append({**student_json(student), "groups": groups_by_student[student.id], "homework": totals})
+    return output
 
 
 def assignment_json(assignment, db, include_students=True):
@@ -662,8 +745,65 @@ def reset_telegram_invite(db: Session = Depends(get_db), user=Depends(auth.curre
 
 @app.get("/api/telegram/students")
 def telegram_students(db: Session = Depends(get_db), user=Depends(auth.current_user)):
-    return [student_json(student) for student in db.scalars(select(m.TelegramStudent).where(
-        m.TelegramStudent.owner_id == user.id, m.TelegramStudent.blocked.is_(False)).order_by(m.TelegramStudent.created_at.desc()))]
+    students = list(db.scalars(select(m.TelegramStudent).where(
+        m.TelegramStudent.owner_id == user.id, m.TelegramStudent.blocked.is_(False)
+    ).order_by(m.TelegramStudent.created_at.desc())))
+    return students_overview_json(students, user, db)
+
+
+@app.get("/api/telegram/students/{student_id}/progress")
+def telegram_student_progress(student_id: int, db: Session = Depends(get_db), user=Depends(auth.current_user)):
+    student = telegram_student_owned(student_id, user, db)
+    if student.blocked:
+        raise HTTPException(404, "Ученик не найден.")
+    profiles = list(db.scalars(
+        select(m.HomeworkProfile)
+        .join(m.HomeworkMembership, m.HomeworkMembership.profile_id == m.HomeworkProfile.id)
+        .where(m.HomeworkMembership.student_id == student.id, m.HomeworkProfile.owner_id == user.id)
+        .order_by(m.HomeworkProfile.created_at.desc())
+    ))
+    profile_by_id = {p.id: p for p in profiles}
+    assignments = list(db.scalars(
+        select(m.HomeworkAssignment)
+        .where(m.HomeworkAssignment.profile_id.in_(list(profile_by_id) or [-1]))
+        .order_by(m.HomeworkAssignment.created_at.desc())
+    ))
+    by_list = {}
+    for assignment in assignments:
+        profile = profile_by_id[assignment.profile_id]
+        group_info = {"id": profile.id, "name": profile.name, "kind": profile.kind}
+        if assignment.list_id not in by_list:
+            by_list[assignment.list_id] = {"assignment": assignment, "groups": [group_info]}
+        elif all(g["id"] != profile.id for g in by_list[assignment.list_id]["groups"]):
+            by_list[assignment.list_id]["groups"].append(group_info)
+    lists = []
+    summary = {"lists_total": len(by_list), "lists_completed": 0, "total": 0,
+               "correct": 0, "clean": 0, "fixed": 0, "mistakes": 0, "with_mistakes": 0, "remaining": 0}
+    for list_id, info in by_list.items():
+        task_list, folder = db.execute(select(m.TaskList, m.Folder).join(m.Folder).where(m.TaskList.id == list_id)).one()
+        stats = progress_summary(student.id, list_id, db, include_items=True)
+        completed = stats["total"] > 0 and stats["correct"] == stats["total"]
+        if completed:
+            summary["lists_completed"] += 1
+        for key in ("total", "correct", "clean", "fixed", "mistakes", "with_mistakes", "remaining"):
+            summary[key] += stats[key]
+        lists.append({
+            "id": info["assignment"].id,
+            "list_id": task_list.id,
+            "name": task_list.name,
+            "category": folder.category,
+            "folder": folder.name,
+            "groups": info["groups"],
+            "created_at": info["assignment"].created_at,
+            "completed": completed,
+            **stats,
+        })
+    return {
+        "student": student_json(student),
+        "groups": [{"id": p.id, "name": p.name, "kind": p.kind} for p in profiles],
+        "summary": summary,
+        "lists": lists,
+    }
 
 
 @app.get("/api/telegram/students/avatar/{telegram_user_id}")
@@ -769,17 +909,18 @@ def homework_list_progress(profile_id: int, list_id: int, db: Session = Depends(
     items = [item for item in db.scalars(select(m.Item).where(m.Item.list_id == list_id).order_by(m.Item.position))
              if not item.needs_review]
     members = list(db.scalars(select(m.TelegramStudent).join(m.HomeworkMembership, m.HomeworkMembership.student_id == m.TelegramStudent.id)
-                             .where(m.HomeworkMembership.profile_id == profile_id)))
+                             .where(m.HomeworkMembership.profile_id == profile_id, m.TelegramStudent.blocked.is_(False))
+                             .order_by(m.TelegramStudent.created_at)))
     result = {"assignment": assignment_json(assignment, db, include_students=False), "students": []}
     for student in members:
         progress = {p.item_id: p for p in db.scalars(select(m.TelegramProgress).where(
             m.TelegramProgress.student_id == student.id,
             m.TelegramProgress.item_id.in_([item.id for item in items] or [-1]),
         ))}
-        result["students"].append({"student": student_json(student), **progress_summary(student.id, list_id, db), "items": [
-            {**item_json(item), "status": "correct" if progress.get(item.id) and progress[item.id].correct else
-             "mistake" if progress.get(item.id) else "new"} for item in items
-        ]})
+        result["students"].append({
+            "student": student_json(student),
+            **student_list_stats(items, progress, include_items=True),
+        })
     return result
 
 
@@ -796,10 +937,11 @@ def normalize_yo(value):
 def telegram_public_item(snapshot):
     data = snapshot.get("public_data") or normalize_yo(snapshot["data"])
     category = snapshot["category"]
+    retry = bool(snapshot.get("retry"))
     if category == "stress":
-        return {"key": snapshot["key"], "id": snapshot["id"], "word": data["word"],
+        return {"key": snapshot["key"], "id": snapshot["id"], "word": data["word"], "retry": retry,
                 "explanation": data.get("explanation", ""), "layout": task_layout(normalize_yo(snapshot["source"]), data)}
-    return {"key": snapshot["key"], "id": snapshot["id"], "parts": data["parts"],
+    return {"key": snapshot["key"], "id": snapshot["id"], "parts": data["parts"], "retry": retry,
             "explanation": data.get("explanation", ""), "layout": task_layout(normalize_yo(snapshot["source"]), data)}
 
 
@@ -892,16 +1034,22 @@ def telegram_session_json(session, db):
                     "correct_answers": correct[:len(choices)]}
     items = [telegram_public_item(item) for item in session.items]
     assignment = db.get(m.HomeworkAssignment, session.assignment_id)
-    completed = [value for key, value in session.answers.items() if not key.startswith("partial:")]
+    unique_ids = list(dict.fromkeys(item["id"] for item in session.items))
+    latest_by_item = {}
+    for item in session.items:
+        if item["key"] in session.answers:
+            latest_by_item[item["id"]] = bool(session.answers[item["key"]].get("correct"))
+    round_correct = sum(value is True for value in latest_by_item.values())
+    round_mistakes = sum(value is False for value in latest_by_item.values())
     return {"id": session.id, "status": session.status, "category": session.items[0]["category"] if session.items else None,
             "name": db.get(m.TaskList, assignment.list_id).name if assignment else "Домашнее задание",
             "assignment_id": session.assignment_id, "items": items, "index": session.cursor,
             "choices": choices, "feedback": feedback,
             "answered": sum(not key.startswith("partial:") for key in session.answers),
-            "round_correct": sum(value.get("correct", False) for value in completed),
-            "round_mistakes": sum(not value.get("correct", False) for value in completed),
-            "round_answered": len(completed),
-            "round_total": len(session.items),
+            "round_correct": round_correct,
+            "round_mistakes": round_mistakes,
+            "round_answered": len(latest_by_item),
+            "round_total": len(unique_ids),
             "progress": telegram_assignment_json(session.student_id, assignment, db) if assignment else {}}
 
 
@@ -969,12 +1117,12 @@ def answer_telegram_session(session_id: str, data: s.TelegramAnswerInput, reques
     if session.status != "active":
         raise HTTPException(409, "Тренировка уже завершена.")
     if data.item_key in session.answers:
-        return session.answers[data.item_key]
-    snapshot = next((item for item in session.items if item["key"] == data.item_key), None)
-    if not snapshot:
+        return {**session.answers[data.item_key], "session": telegram_session_json(session, db)}
+    snapshot_index = next((idx for idx, item in enumerate(session.items) if item["key"] == data.item_key), None)
+    if snapshot_index is None:
         raise HTTPException(422, "Задание не входит в тренировку.")
+    snapshot = session.items[snapshot_index]
     payload = snapshot["data"]
-    normalized_payload = normalize_yo(payload)
     if "word" in payload:
         choice = data.choices[0]
         if not isinstance(choice, int) or choice < 0 or choice >= len(payload["word"]) or payload["word"][choice].lower() not in "аеёиоуыэюя":
@@ -994,7 +1142,8 @@ def answer_telegram_session(session_id: str, data: s.TelegramAnswerInput, reques
         raise HTTPException(409, "Нельзя изменить уже данный ответ.")
     results = [normalize_yo(choice) == normalize_yo(correct) for choice, correct in zip(data.choices, correct_answers)]
     complete = len(data.choices) == len(correct_answers)
-    result = {"correct": all(results), "results": results,
+    is_correct = all(results)
+    result = {"correct": is_correct, "results": results,
               "correct_answers": normalize_yo(correct_answers[:len(data.choices)]), "complete": complete}
     answers = dict(session.answers)
     answers[key] = data.choices
@@ -1004,21 +1153,72 @@ def answer_telegram_session(session_id: str, data: s.TelegramAnswerInput, reques
         progress = db.scalar(select(m.TelegramProgress).where(m.TelegramProgress.student_id == session.student_id,
                                                              m.TelegramProgress.item_id == snapshot["id"]))
         if progress:
-            progress.correct = all(results)
+            progress.correct = is_correct
             progress.attempts += 1
+            if not is_correct:
+                progress.wrong_attempts = (progress.wrong_attempts or 0) + 1
             progress.updated_at = m.now()
         else:
-            db.add(m.TelegramProgress(student_id=session.student_id, item_id=snapshot["id"], correct=all(results)))
+            db.add(m.TelegramProgress(
+                student_id=session.student_id,
+                item_id=snapshot["id"],
+                correct=is_correct,
+                attempts=1,
+                wrong_attempts=0 if is_correct else 1,
+            ))
+        if not is_correct:
+            has_pending_retry = any(
+                item["id"] == snapshot["id"] and item["key"] not in answers
+                for item in session.items[snapshot_index + 1:]
+            )
+            if not has_pending_retry:
+                retry_snapshot = {
+                    "key": secrets.token_urlsafe(9),
+                    "id": snapshot["id"],
+                    "list_id": snapshot["list_id"],
+                    "data": snapshot["data"],
+                    "public_data": telegram_public_data(snapshot["data"], snapshot["category"]),
+                    "source": snapshot["source"],
+                    "category": snapshot["category"],
+                    "retry": True,
+                }
+                updated_items = list(session.items)
+                insert_at = min(len(updated_items), max(session.cursor, snapshot_index) + 4)
+                updated_items.insert(insert_at, retry_snapshot)
+                session.items = updated_items
     session.answers = answers
     db.commit()
-    return result
+    return {**result, "session": telegram_session_json(session, db)}
 
 
 @app.post("/api/telegram/sessions/{session_id}/advance")
 def advance_telegram_session(session_id: str, data: s.TelegramAdvanceInput, request: Request, db: Session = Depends(get_db)):
     session = telegram_owned_session(session_id, request, db)
-    if session.items[session.cursor]["key"] != data.item_key or data.item_key not in session.answers:
+    if session.cursor >= len(session.items) or session.items[session.cursor]["key"] != data.item_key or data.item_key not in session.answers:
         raise HTTPException(409, "Сначала ответьте на текущее задание.")
+    if session.cursor + 1 >= len(session.items):
+        latest_by_id = {}
+        latest_snap = {}
+        for item in session.items:
+            if item["key"] in session.answers:
+                latest_by_id[item["id"]] = bool(session.answers[item["key"]].get("correct"))
+                latest_snap[item["id"]] = item
+        missed_ids = [iid for iid, ok in latest_by_id.items() if not ok]
+        if missed_ids:
+            updated_items = list(session.items)
+            for iid in missed_ids:
+                snap = latest_snap[iid]
+                updated_items.append({
+                    "key": secrets.token_urlsafe(9),
+                    "id": snap["id"],
+                    "list_id": snap["list_id"],
+                    "data": snap["data"],
+                    "public_data": telegram_public_data(snap["data"], snap["category"]),
+                    "source": snap["source"],
+                    "category": snap["category"],
+                    "retry": True,
+                })
+            session.items = updated_items
     if session.cursor + 1 < len(session.items):
         session.cursor += 1
     else:

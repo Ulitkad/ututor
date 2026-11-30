@@ -19,6 +19,7 @@ export const router = createRouter({
   scrollBehavior: () => ({ top: 0 }),
 })
 router.beforeEach(async to => {
+  if (to.path === '/mini-app') return
   const auth = useAuth()
   await auth.init()
   if (!to.meta.public && !auth.user) return '/login'

@@ -101,26 +101,53 @@ def test_telegram_invite_homework_mini_app_and_reset(client, teacher, monkeypatc
 
     session = client.post(f"/api/telegram/assignments/{assignment['id']}/sessions", headers=headers).json()
     item_key = session["items"][0]["key"]
-    assert session["round_total"] == 1
+    assert session["round_total"] == 1 and not session["items"][0]["retry"]
     wrong = client.post(f"/api/telegram/sessions/{session['id']}/answers", headers=headers,
                         json={"item_key": item_key, "choices": [""]})
     assert wrong.status_code == 200 and not wrong.json()["correct"]
+    assert len(wrong.json()["session"]["items"]) == 2
     after_wrong = client.get(f"/api/telegram/sessions/{session['id']}", headers=headers).json()
-    assert (after_wrong["round_answered"], after_wrong["round_correct"], after_wrong["round_mistakes"]) == (1, 0, 1)
-    assert client.post(f"/api/telegram/sessions/{session['id']}/advance", headers=headers,
-                       json={"item_key": item_key}).json()["status"] == "finished"
+    assert (after_wrong["round_total"], after_wrong["round_answered"], after_wrong["round_correct"], after_wrong["round_mistakes"]) == (1, 1, 0, 1)
 
+    advanced = client.post(f"/api/telegram/sessions/{session['id']}/advance", headers=headers,
+                           json={"item_key": item_key}).json()
+    assert advanced["status"] == "active" and advanced["index"] == 1
+    retry_key = advanced["items"][1]["key"]
+    assert retry_key != item_key and advanced["items"][1]["retry"] is True
+
+    # While mid-session before fixing the mistake, progress reflects the active mistake.
     assignment = client.get("/api/telegram/me", headers=headers).json()["assignments"][0]
     assert (assignment["correct"], assignment["mistakes"], assignment["remaining"]) == (0, 1, 0)
-    retry = client.post(f"/api/telegram/assignments/{assignment['id']}/sessions", headers=headers).json()
-    retry_key = retry["items"][0]["key"]
-    correct = client.post(f"/api/telegram/sessions/{retry['id']}/answers", headers=headers,
-                          json={"item_key": retry_key, "choices": ["ь"]})
+    list_progress = client.get(f"/api/homework/{profile['id']}/lists/{task_list['id']}/progress", headers=teacher).json()
+    assert list_progress["students"][0]["items"][0]["status"] == "mistake"
+    assert list_progress["students"][0]["items"][0]["wrong_attempts"] == 1
+
+    # Resuming returns the same active session; missing again keeps cycling until answered right.
+    resumed = client.post(f"/api/telegram/assignments/{assignment['id']}/sessions", headers=headers).json()
+    assert resumed["id"] == session["id"] and resumed["index"] == 1
+    wrong_again = client.post(f"/api/telegram/sessions/{session['id']}/answers", headers=headers,
+                              json={"item_key": retry_key, "choices": [""]})
+    assert wrong_again.status_code == 200 and not wrong_again.json()["correct"]
+    advanced_again = client.post(f"/api/telegram/sessions/{session['id']}/advance", headers=headers,
+                                 json={"item_key": retry_key}).json()
+    assert advanced_again["status"] == "active" and advanced_again["index"] == 2
+    final_key = advanced_again["items"][2]["key"]
+
+    correct = client.post(f"/api/telegram/sessions/{session['id']}/answers", headers=headers,
+                          json={"item_key": final_key, "choices": ["ь"]})
     assert correct.status_code == 200 and correct.json()["correct"]
-    assert client.post(f"/api/telegram/sessions/{retry['id']}/advance", headers=headers,
-                       json={"item_key": retry_key}).json()["status"] == "finished"
+    assert (correct.json()["session"]["round_total"], correct.json()["session"]["round_correct"], correct.json()["session"]["round_mistakes"]) == (1, 1, 0)
+    assert client.post(f"/api/telegram/sessions/{session['id']}/advance", headers=headers,
+                       json={"item_key": final_key}).json()["status"] == "finished"
     assignment = client.get("/api/telegram/me", headers=headers).json()["assignments"][0]
     assert (assignment["correct"], assignment["mistakes"], assignment["remaining"]) == (1, 0, 0)
+
+    # Teacher still sees that this mastered word had 2 wrong attempts ("fixed").
+    list_progress = client.get(f"/api/homework/{profile['id']}/lists/{task_list['id']}/progress", headers=teacher).json()
+    student_row = list_progress["students"][0]
+    assert (student_row["correct"], student_row["clean"], student_row["fixed"], student_row["mistakes"]) == (1, 0, 1, 0)
+    assert student_row["items"][0]["status"] == "fixed"
+    assert (student_row["items"][0]["attempts"], student_row["items"][0]["wrong_attempts"]) == (3, 2)
 
     assert client.delete(f"/api/telegram/students/{student['id']}", headers=teacher).status_code == 204
     assert client.get("/api/telegram/me", headers=headers).status_code == 403
@@ -143,3 +170,83 @@ def test_telegram_webhook_rejects_unknown_chat(client, monkeypatch):
     })
     assert response.status_code == 200
     assert sent[-1][1]["text"] == "Для использования бота, вы должны иметь приглашение"
+
+
+def test_teacher_student_progress_across_lists_and_groups(client, admin, teacher, monkeypatch):
+    monkeypatch.setattr(tg, "BOT_TOKEN", BOT_TOKEN)
+    monkeypatch.setattr(tg, "BOT_USERNAME", "ututor_test_bot")
+    monkeypatch.setattr(tg, "WEBHOOK_SECRET", "")
+    monkeypatch.setattr(tg, "avatar_url_for", lambda _telegram_user_id: None)
+    monkeypatch.setattr(tg, "bot_api", lambda *_args, **_kwargs: None)
+
+    invite_token = parse_qs(urlparse(client.get("/api/telegram/invite", headers=teacher).json()["url"]).query)["start"][0]
+    client.post("/api/telegram/webhook", json={
+        "message": {"chat": {"id": 9100}, "from": TELEGRAM_USER, "text": f"/start {invite_token}"},
+    })
+    student = client.get("/api/telegram/students", headers=teacher).json()[0]
+    assert student["homework"]["lists_total"] == 0
+
+    spell_folder = post(client, "/folders", teacher, name="Орфография", category="spelling")
+    stress_folder = post(client, "/folders", teacher, name="Орфоэпия", category="stress")
+    spell_list = post(client, f"/folders/{spell_folder['id']}/lists", teacher,
+                      name="Непроизносимые", raw="опас(,т)ный\nчес(т,)ный\nмес(т,)ный")
+    stress_list = post(client, f"/folders/{stress_folder['id']}/lists", teacher,
+                       name="Ударения", raw="каталОг")
+
+    group_a = client.post("/api/homework", headers=teacher, json={"name": "11А", "kind": "group", "note": ""}).json()
+    group_b = client.post("/api/homework", headers=teacher, json={"name": "Индивидуально", "kind": "student", "note": ""}).json()
+    for gid in (group_a["id"], group_b["id"]):
+        assert client.post(f"/api/homework/{gid}/students", headers=teacher, json={"student_id": student["id"]}).status_code == 201
+        assert client.post(f"/api/homework/{gid}/lists", headers=teacher, json={"list_id": spell_list["id"]}).status_code == 201
+    assert client.post(f"/api/homework/{group_a['id']}/lists", headers=teacher, json={"list_id": stress_list["id"]}).status_code == 201
+
+    headers = mini_headers(student["id"])
+    assignments = {a["list_id"]: a for a in client.get("/api/telegram/me", headers=headers).json()["assignments"]}
+
+    # Complete stress_list cleanly on first try -> completed list.
+    stress_session = client.post(f"/api/telegram/assignments/{assignments[stress_list['id']]['id']}/sessions", headers=headers).json()
+    stress_key = stress_session["items"][0]["key"]
+    assert client.post(f"/api/telegram/sessions/{stress_session['id']}/answers", headers=headers,
+                       json={"item_key": stress_key, "choices": [5]}).json()["correct"]
+    assert client.post(f"/api/telegram/sessions/{stress_session['id']}/advance", headers=headers,
+                       json={"item_key": stress_key}).json()["status"] == "finished"
+
+    # In spell_list (3 words): answer 1st word cleanly, 2nd word wrong (leaves active mistake + 1 unseen).
+    spell_session = client.post(f"/api/telegram/assignments/{assignments[spell_list['id']]['id']}/sessions", headers=headers).json()
+    first_item, second_item = spell_session["items"][0], spell_session["items"][1]
+    first_correct = "" if "опас" in first_item["parts"][0]["text"] else "т"
+    second_wrong = "т" if "опас" in second_item["parts"][0]["text"] else ""
+    assert client.post(f"/api/telegram/sessions/{spell_session['id']}/answers", headers=headers,
+                       json={"item_key": first_item["key"], "choices": [first_correct]}).json()["correct"]
+    client.post(f"/api/telegram/sessions/{spell_session['id']}/advance", headers=headers, json={"item_key": first_item["key"]})
+    assert not client.post(f"/api/telegram/sessions/{spell_session['id']}/answers", headers=headers,
+                           json={"item_key": second_item["key"], "choices": [second_wrong]}).json()["correct"]
+
+    # Overview on /api/telegram/students deduplicates spell_list across group_a and group_b.
+    overview = client.get("/api/telegram/students", headers=teacher).json()[0]
+    assert overview["homework"] == {
+        "lists_total": 2,
+        "lists_completed": 1,
+        "total": 4,
+        "correct": 2,
+        "clean": 2,
+        "fixed": 0,
+        "mistakes": 1,
+        "with_mistakes": 1,
+        "remaining": 1,
+    }
+
+    report = client.get(f"/api/telegram/students/{student['id']}/progress", headers=teacher)
+    assert report.status_code == 200
+    body = report.json()
+    assert body["summary"] == overview["homework"]
+    assert len(body["lists"]) == 2
+    by_list_id = {lst["list_id"]: lst for lst in body["lists"]}
+    assert len(by_list_id[spell_list["id"]]["groups"]) == 2
+    statuses = sorted(item["status"] for item in by_list_id[spell_list["id"]]["items"])
+    assert statuses == ["correct", "mistake", "new"]
+    assert by_list_id[stress_list["id"]]["completed"] is True
+    assert by_list_id[stress_list["id"]]["items"][0]["status"] == "correct"
+
+    # Another user cannot inspect this teacher's student.
+    assert client.get(f"/api/telegram/students/{student['id']}/progress", headers=admin).status_code == 404

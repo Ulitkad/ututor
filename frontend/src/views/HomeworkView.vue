@@ -6,14 +6,16 @@ import Modal from '../components/Modal.vue'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 import EmptyState from '../components/EmptyState.vue'
 import ListPickerModal from '../components/ListPickerModal.vue'
-import { initials, percentage } from '../utils'
+import StudentWordList from '../components/StudentWordList.vue'
+import StudentProgressModal from '../components/StudentProgressModal.vue'
+import { categoryById, initials, percentage } from '../utils'
 
 const ui = useUI()
 const profiles = ref([]), students = ref([]), library = ref({ folders: [], lists: [] }), loading = ref(true), error = ref('')
 const creating = ref(false), editing = ref(null), form = ref({ name: '', kind: 'group', note: '' })
 const detailId = ref(null), actionProfileId = ref(null)
 const listModal = ref(false), studentModal = ref(false), selectedStudentIds = ref(new Set())
-const progress = ref(null), progressOpen = ref(false), progressLoading = ref(false), deleting = ref(null), busy = ref(false)
+const progress = ref(null), progressOpen = ref(false), progressLoading = ref(false), selectedProgressRow = ref(null), inspectedStudent = ref(null), deleting = ref(null), busy = ref(false)
 
 const detailProfile = computed(() => profiles.value.find(p => p.id === detailId.value) || null)
 const targetProfile = computed(() => profiles.value.find(p => p.id === actionProfileId.value) || null)
@@ -95,10 +97,26 @@ async function removeList(list) {
 
 async function showProgress(list) {
   if (!detailProfile.value) return
-  progressOpen.value = true; progressLoading.value = true; progress.value = { assignment: { name: list.name }, students: [] }
+  selectedProgressRow.value = null
+  progressOpen.value = true; progressLoading.value = true; progress.value = { assignment: { name: list.name, category: list.category }, students: [] }
   try { progress.value = await api(`/homework/${detailProfile.value.id}/lists/${list.list_id}/progress`) }
   catch (e) { ui.notify(e.message, 'error'); progressOpen.value = false }
   finally { progressLoading.value = false }
+}
+
+function closeProgress() {
+  progressOpen.value = false
+  progress.value = null
+  selectedProgressRow.value = null
+}
+
+function openStudentAllLists(student) {
+  closeProgress()
+  inspectedStudent.value = student
+}
+
+function completedStudentsCount(list) {
+  return (list.students || []).filter(s => s.total > 0 && s.correct === s.total).length
 }
 
 async function removeProfile(done) {
@@ -190,7 +208,7 @@ async function removeProfile(done) {
       @submit="assignLists"
     />
 
-    <Modal v-if="detailProfile && !studentModal && !listModal && !progressOpen" title="Домашнее задание" :subtitle="detailProfile.name" wide @close="detailId = null">
+    <Modal v-if="detailProfile && !studentModal && !listModal && !progressOpen && !inspectedStudent" title="Домашнее задание" :subtitle="detailProfile.name" wide @close="detailId = null">
       <div class="modal-body detail-body">
         <div class="detail-heading">
           <div><h3>{{ detailProfile.name }}</h3><p>{{ detailProfile.students.length }} учеников · {{ detailProfile.lists.length }} списков</p></div>
@@ -203,9 +221,11 @@ async function removeProfile(done) {
           <h4>Ученики</h4>
           <div v-if="detailProfile.students.length" class="member-chips">
             <span v-for="student in detailProfile.students" :key="student.id" class="member-chip">
-              <span class="mini-avatar"><img v-if="student.avatar_url" :src="student.avatar_url" /><span v-else>{{ initials(student.name) }}</span></span>
-              {{ student.name }}
-              <button type="button" @click="unbindStudent(student)" aria-label="Убрать ученика"><Icon name="X" :size="13" /></button>
+              <button type="button" class="member-chip-open" title="Посмотреть прогресс ученика" @click="inspectedStudent = student">
+                <span class="mini-avatar"><img v-if="student.avatar_url" :src="student.avatar_url" alt="" /><span v-else>{{ initials(student.name) }}</span></span>
+                <span>{{ student.name }}</span>
+              </button>
+              <button type="button" class="member-chip-remove" @click="unbindStudent(student)" aria-label="Убрать ученика"><Icon name="X" :size="13" /></button>
             </span>
           </div>
           <p v-else class="muted">Добавьте учеников, чтобы назначить им задания.</p>
@@ -215,12 +235,15 @@ async function removeProfile(done) {
           <div v-if="detailProfile.lists.length" class="assigned-lists">
             <article v-for="list in detailProfile.lists" :key="list.id" class="assigned-list">
               <button type="button" class="assigned-list-main" @click="showProgress(list)">
-                <span class="file-icon"><Icon name="FileText" :size="18" /></span>
-                <span><strong>{{ list.name }}</strong><small>{{ list.folder }} · {{ list.total }} заданий</small></span>
+                <span class="file-icon"><Icon :name="categoryById(list.category).icon" :size="18" /></span>
+                <span><strong>{{ list.name }}</strong><small>{{ categoryById(list.category).short }} · {{ list.folder }} · {{ list.total }} заданий</small></span>
                 <Icon name="ChevronRight" :size="17" />
               </button>
               <div class="assigned-list-foot">
-                <span>{{ list.students.length }} учеников получают список</span>
+                <span>
+                  {{ list.students.length }} учеников
+                  <template v-if="list.students.length"> · готово у {{ completedStudentsCount(list) }} из {{ list.students.length }}</template>
+                </span>
                 <button type="button" class="icon-btn red" title="Снять список" @click="removeList(list)"><Icon name="X" :size="15" /></button>
               </div>
             </article>
@@ -230,11 +253,78 @@ async function removeProfile(done) {
       </div>
     </Modal>
 
-    <Modal v-if="progressOpen" title="Прогресс по списку" :subtitle="progress?.assignment?.name" wide @close="progressOpen = false; progress = null"><div class="modal-body progress-modal"><div v-if="progressLoading" class="loading"><Icon name="LoaderCircle" class="spin" />Загружаем прогресс…</div><template v-else><article v-for="row in progress.students" :key="row.student.id" class="progress-row"><div class="choice-avatar"><img v-if="row.student.avatar_url" :src="row.student.avatar_url" /><span v-else>{{ initials(row.student.name) }}</span></div><div class="progress-row-main"><div class="progress-row-title"><strong>{{ row.student.name }}</strong><span>{{ row.correct }} верно · {{ row.mistakes }} ошибок · {{ row.remaining }} осталось</span></div><div class="segmented-progress"><span class="progress-correct" :style="{ width: percentage(row.correct, row.total) + '%' }"></span><span class="progress-mistake" :style="{ width: percentage(row.mistakes, row.total) + '%' }"></span></div><small>{{ percentage(row.correct, row.total) }}% правильно</small></div></article><p v-if="!progress.students.length" class="muted">В группу ещё не добавлены ученики.</p></template></div></Modal>
+    <Modal v-if="progressOpen" title="Прогресс по списку" :subtitle="progress?.assignment?.name" wide @close="closeProgress">
+      <div class="modal-body progress-modal">
+        <div v-if="progressLoading" class="loading"><Icon name="LoaderCircle" class="spin" />Загружаем прогресс…</div>
+        <template v-else-if="selectedProgressRow">
+          <div class="progress-drill-bar">
+            <button type="button" class="btn secondary sm" @click="selectedProgressRow = null">
+              <Icon name="ArrowLeft" :size="15" />Ко всем ученикам списка
+            </button>
+            <button type="button" class="btn soft sm" @click="openStudentAllLists(selectedProgressRow.student)">
+              Все списки ученика<Icon name="ArrowUpRight" :size="14" />
+            </button>
+          </div>
+          <div class="progress-student-banner">
+            <div class="choice-avatar">
+              <img v-if="selectedProgressRow.student.avatar_url" :src="selectedProgressRow.student.avatar_url" alt="" />
+              <span v-else>{{ initials(selectedProgressRow.student.name) }}</span>
+            </div>
+            <div>
+              <strong>{{ selectedProgressRow.student.name }}</strong>
+              <p class="muted">
+                Освоено {{ selectedProgressRow.correct }} из {{ selectedProgressRow.total }} ({{ percentage(selectedProgressRow.correct, selectedProgressRow.total) }}%)
+                <template v-if="selectedProgressRow.fixed"> · исправлено после ошибок: {{ selectedProgressRow.fixed }}</template>
+                <template v-if="selectedProgressRow.mistakes"> · с ошибкой: {{ selectedProgressRow.mistakes }}</template>
+              </p>
+            </div>
+          </div>
+          <StudentWordList :items="selectedProgressRow.items || []" :category="progress?.assignment?.category || 'spelling'" />
+        </template>
+        <template v-else>
+          <p v-if="progress.students.length" class="progress-hint muted">Нажмите на ученика, чтобы посмотреть ответы по каждому слову.</p>
+          <button
+            v-for="row in progress.students"
+            :key="row.student.id"
+            type="button"
+            class="progress-row clickable-row"
+            @click="selectedProgressRow = row"
+          >
+            <div class="choice-avatar"><img v-if="row.student.avatar_url" :src="row.student.avatar_url" alt="" /><span v-else>{{ initials(row.student.name) }}</span></div>
+            <div class="progress-row-main">
+              <div class="progress-row-title">
+                <strong>{{ row.student.name }}</strong>
+                <span>
+                  {{ row.correct }} / {{ row.total }} освоено
+                  <template v-if="row.fixed"> · {{ row.fixed }} исправлено</template>
+                  <template v-if="row.mistakes"> · {{ row.mistakes }} с ошибкой</template>
+                  <template v-if="row.remaining"> · {{ row.remaining }} осталось</template>
+                </span>
+              </div>
+              <div class="segmented-progress">
+                <span class="progress-clean" :style="{ width: percentage(row.clean ?? row.correct, row.total) + '%' }"></span>
+                <span class="progress-fixed" :style="{ width: percentage(row.fixed || 0, row.total) + '%' }"></span>
+                <span class="progress-mistake" :style="{ width: percentage(row.mistakes, row.total) + '%' }"></span>
+              </div>
+              <div class="progress-row-foot">
+                <small>{{ percentage(row.correct, row.total) }}% выполнено</small>
+                <span class="progress-open-label">По словам <Icon name="ChevronRight" :size="14" /></span>
+              </div>
+            </div>
+          </button>
+          <p v-if="!progress.students.length" class="muted">В группу ещё не добавлены ученики.</p>
+        </template>
+      </div>
+      <footer class="modal-footer">
+        <button type="button" class="btn secondary" @click="closeProgress">Закрыть</button>
+      </footer>
+    </Modal>
+
+    <StudentProgressModal v-if="inspectedStudent" :student="inspectedStudent" @close="inspectedStudent = null" />
     <ConfirmDialog v-if="deleting" title="Удалить домашнюю группу?" :message="`«${deleting.name}» и назначения будут удалены. Прогресс учеников сохранится.`" action="Удалить" @close="deleting = null" @confirm="removeProfile" />
   </section>
 </template>
 
 <style scoped>
-.heading-dot{color:#0284c7}.homework-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}.homework-card{padding:21px;cursor:pointer}.homework-card.selected,.homework-card:hover{border-color:#9ed4f1;box-shadow:0 8px 25px #0284c70c}.homework-card-top{display:flex;justify-content:space-between;align-items:center;margin-bottom:17px}.homework-card-actions{display:flex;gap:4px}.profile-avatar{width:47px;height:47px;border-radius:15px;display:flex;justify-content:center;align-items:center;background:#eaf5ff;color:#5d9dca}.homework-card h3{overflow-wrap:anywhere;margin-bottom:9px}.homework-note{font-size:13px;color:#8d9bad;line-height:1.5;margin:11px 0;min-height:20px}.homework-stats{border-top:1px solid #edf2f7;border-bottom:1px solid #edf2f7;padding:14px 0;margin:19px 0 14px;display:flex;justify-content:space-between;gap:8px;color:#8b9bad;font-size:12px}.homework-stats span{display:flex;gap:6px;align-items:center}.homework-actions{display:flex;gap:8px}.homework-actions .btn{flex:1}.new-homework-card{min-height:230px;border:1px dashed #d8e4ef;border-radius:18px;background:#fbfdff70;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:12px;color:#8ca1b4}.new-homework-card:hover{background:#f4faff;color:#0284c7;border-color:#9dcfeb}.kind-buttons{display:grid;grid-template-columns:1fr 1fr;gap:12px}.kind-buttons button{border:1px solid #e4ebf4;border-radius:12px;padding:18px;display:flex;flex-direction:column;align-items:center;gap:10px;background:#fff;color:#9bacc0;position:relative;font-size:14px;font-weight:500}.kind-buttons button:hover:not(.active){border-color:#cbd5e1;background:#f8fbff;color:#64748b}.kind-buttons button.active{border-color:#7cc4f0;background:#f0f9ff;color:#0284c7;box-shadow:inset 0 0 0 1px #dff1fe}.kind-check{position:absolute;top:10px;right:10px;color:#0284c7}.choice-list{display:grid;gap:7px;max-height:48vh;overflow:auto}.choice-list label{display:flex;align-items:center;gap:12px;padding:12px;border:1px solid #e5edf4;border-radius:10px;cursor:pointer}.choice-list label.checked,.choice-list label:has(input:checked){background:#f0f9ff;border-color:#a9d9f1}.choice-list input{width:17px;height:17px;accent-color:#0284c7;flex-shrink:0}.choice-text{min-width:0;flex:1}.choice-list strong{display:block;font-size:14px;overflow-wrap:anywhere}.choice-list p{font-size:12px;color:#91a0b2;margin-top:4px;overflow-wrap:anywhere}.choice-avatar,.mini-avatar{width:38px;height:38px;border-radius:12px;overflow:hidden;display:flex;align-items:center;justify-content:center;background:#eef6fd;color:#629bc1;font-size:12px;font-weight:600;flex-shrink:0}.choice-avatar img,.mini-avatar img{width:100%;height:100%;object-fit:cover}.detail-body{padding-top:16px}.detail-heading{display:flex;justify-content:space-between;align-items:flex-start;gap:15px;margin-bottom:24px}.detail-heading h3{font-size:20px}.detail-heading p{color:#8d9aaa;margin-top:5px}.detail-buttons{display:flex;gap:8px}.detail-section{margin-top:25px}.detail-section h4{font-size:15px;margin-bottom:11px}.member-chips{display:flex;flex-wrap:wrap;gap:8px}.member-chip{display:inline-flex;align-items:center;gap:7px;padding:6px 8px 6px 6px;background:#f5f9fc;border:1px solid #e4edf4;border-radius:20px;font-size:13px;color:#5e7389}.member-chip button{width:21px;height:21px;border:0;border-radius:50%;display:flex;align-items:center;justify-content:center;background:#e8eef4;color:#9aabbc}.mini-avatar{width:26px;height:26px;border-radius:50%;font-size:10px}.assigned-lists{display:grid;gap:10px}.assigned-list{border:1px solid #e4edf4;border-radius:12px;padding:12px}.assigned-list-main{width:100%;display:flex;align-items:center;gap:11px;text-align:left;border:0;background:none}.assigned-list-main>span:nth-child(2){flex:1;min-width:0}.assigned-list-main strong{display:block;font-size:14px;overflow-wrap:anywhere}.assigned-list-main small{display:block;color:#91a0b0;font-size:12px;margin-top:4px}.assigned-list-foot{border-top:1px solid #edf2f6;margin-top:11px;padding-top:10px;display:flex;justify-content:space-between;align-items:center;color:#91a0b0;font-size:12px}.progress-row{display:flex;gap:12px;padding:15px 0;border-bottom:1px solid #edf2f7}.progress-row:last-child{border:0}.progress-row-main{flex:1;min-width:0}.progress-row-title{display:flex;justify-content:space-between;gap:10px;margin-bottom:9px}.progress-row-title strong{font-size:14px}.progress-row-title span{font-size:12px;color:#8d9baa;text-align:right}.segmented-progress{height:8px;border-radius:8px;overflow:hidden;background:#edf2f7;display:flex}.segmented-progress span{height:100%}.progress-correct{background:#55b998}.progress-mistake{background:#e88998}.progress-row-main small{font-size:12px;color:#7aa18f;display:block;margin-top:6px}@media(max-width:1050px){.homework-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:760px){.homework-grid{grid-template-columns:1fr}.detail-heading{flex-direction:column}.detail-buttons{width:100%}.detail-buttons .btn{flex:1}.progress-row-title{display:block}.progress-row-title span{display:block;text-align:left;margin-top:4px}}
+.heading-dot{color:#0284c7}.homework-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}.homework-card{padding:21px;cursor:pointer}.homework-card.selected,.homework-card:hover{border-color:#9ed4f1;box-shadow:0 8px 25px #0284c70c}.homework-card-top{display:flex;justify-content:space-between;align-items:center;margin-bottom:17px}.homework-card-actions{display:flex;gap:4px}.profile-avatar{width:47px;height:47px;border-radius:15px;display:flex;justify-content:center;align-items:center;background:#eaf5ff;color:#5d9dca}.homework-card h3{overflow-wrap:anywhere;margin-bottom:9px}.homework-note{font-size:13px;color:#8d9bad;line-height:1.5;margin:11px 0;min-height:20px}.homework-stats{border-top:1px solid #edf2f7;border-bottom:1px solid #edf2f7;padding:14px 0;margin:19px 0 14px;display:flex;justify-content:space-between;gap:8px;color:#8b9bad;font-size:12px}.homework-stats span{display:flex;gap:6px;align-items:center}.homework-actions{display:flex;gap:8px}.homework-actions .btn{flex:1}.new-homework-card{min-height:230px;border:1px dashed #d8e4ef;border-radius:18px;background:#fbfdff70;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:12px;color:#8ca1b4}.new-homework-card:hover{background:#f4faff;color:#0284c7;border-color:#9dcfeb}.kind-buttons{display:grid;grid-template-columns:1fr 1fr;gap:12px}.kind-buttons button{border:1px solid #e4ebf4;border-radius:12px;padding:18px;display:flex;flex-direction:column;align-items:center;gap:10px;background:#fff;color:#9bacc0;position:relative;font-size:14px;font-weight:500}.kind-buttons button:hover:not(.active){border-color:#cbd5e1;background:#f8fbff;color:#64748b}.kind-buttons button.active{border-color:#7cc4f0;background:#f0f9ff;color:#0284c7;box-shadow:inset 0 0 0 1px #dff1fe}.kind-check{position:absolute;top:10px;right:10px;color:#0284c7}.choice-list{display:grid;gap:7px;max-height:48vh;overflow:auto}.choice-list label{display:flex;align-items:center;gap:12px;padding:12px;border:1px solid #e5edf4;border-radius:10px;cursor:pointer}.choice-list label.checked,.choice-list label:has(input:checked){background:#f0f9ff;border-color:#a9d9f1}.choice-list input{width:17px;height:17px;accent-color:#0284c7;flex-shrink:0}.choice-text{min-width:0;flex:1}.choice-list strong{display:block;font-size:14px;overflow-wrap:anywhere}.choice-list p{font-size:12px;color:#91a0b2;margin-top:4px;overflow-wrap:anywhere}.choice-avatar,.mini-avatar{width:38px;height:38px;border-radius:12px;overflow:hidden;display:flex;align-items:center;justify-content:center;background:#eef6fd;color:#629bc1;font-size:12px;font-weight:600;flex-shrink:0}.choice-avatar img,.mini-avatar img{width:100%;height:100%;object-fit:cover}.detail-body{padding-top:16px}.detail-heading{display:flex;justify-content:space-between;align-items:flex-start;gap:15px;margin-bottom:24px}.detail-heading h3{font-size:20px}.detail-heading p{color:#8d9aaa;margin-top:5px}.detail-buttons{display:flex;gap:8px}.detail-section{margin-top:25px}.detail-section h4{font-size:15px;margin-bottom:11px}.member-chips{display:flex;flex-wrap:wrap;gap:8px}.member-chip{display:inline-flex;align-items:center;gap:5px;padding:4px 7px 4px 5px;background:#f5f9fc;border:1px solid #e4edf4;border-radius:20px;font-size:13px;color:#5e7389}.member-chip-open{display:inline-flex;align-items:center;gap:7px;border:0;background:none;padding:2px 4px 2px 0;color:inherit;font:inherit}.member-chip-open:hover{color:#0284c7}.member-chip-remove{width:21px;height:21px;border:0;border-radius:50%;display:flex;align-items:center;justify-content:center;background:#e8eef4;color:#9aabbc}.member-chip-remove:hover{background:#ffe4e6;color:#e11d48}.mini-avatar{width:26px;height:26px;border-radius:50%;font-size:10px}.assigned-lists{display:grid;gap:10px}.assigned-list{border:1px solid #e4edf4;border-radius:12px;padding:12px}.assigned-list-main{width:100%;display:flex;align-items:center;gap:11px;text-align:left;border:0;background:none}.assigned-list-main>span:nth-child(2){flex:1;min-width:0}.assigned-list-main strong{display:block;font-size:14px;overflow-wrap:anywhere}.assigned-list-main small{display:block;color:#91a0b0;font-size:12px;margin-top:4px}.assigned-list-foot{border-top:1px solid #edf2f6;margin-top:11px;padding-top:10px;display:flex;justify-content:space-between;align-items:center;color:#91a0b0;font-size:12px}.progress-hint{margin-bottom:10px;font-size:14px}.progress-row{display:flex;gap:12px;padding:15px 12px;border:1px solid #e6eef5;border-radius:13px;margin-bottom:9px;width:100%;text-align:left;background:#fff}.progress-row:last-child{margin-bottom:0}.clickable-row:hover{border-color:#9dd1f0;background:#f9fcff}.progress-row-main{flex:1;min-width:0}.progress-row-title{display:flex;justify-content:space-between;gap:10px;margin-bottom:9px}.progress-row-title strong{font-size:15px;color:#1e3148}.progress-row-title span{font-size:13px;color:#8293a5;text-align:right}.segmented-progress{height:8px;border-radius:8px;overflow:hidden;background:#edf2f7;display:flex}.segmented-progress span{height:100%}.progress-clean,.progress-correct{background:#55b998}.progress-fixed{background:#f0a44c}.progress-mistake{background:#e88998}.progress-row-foot{display:flex;justify-content:space-between;align-items:center;margin-top:7px}.progress-row-foot small{font-size:13px;color:#54947a}.progress-open-label{display:inline-flex;align-items:center;gap:3px;font-size:13px;color:#0284c7;font-weight:500}.progress-drill-bar{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px}.progress-student-banner{display:flex;align-items:center;gap:12px;padding:13px 15px;border-radius:13px;background:#f8fbff;border:1px solid #e4eef7;margin-bottom:14px}.progress-student-banner strong{display:block;font-size:16px}.progress-student-banner p{margin-top:3px;font-size:14px}@media(max-width:1050px){.homework-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:760px){.homework-grid{grid-template-columns:1fr}.detail-heading{flex-direction:column}.detail-buttons{width:100%}.detail-buttons .btn{flex:1}.progress-row-title{display:block}.progress-row-title span{display:block;text-align:left;margin-top:4px}}
 </style>

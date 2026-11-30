@@ -20,11 +20,19 @@ def migrate(engine, db):
                 conn.execute(text(f"ALTER TABLE training_sessions ADD COLUMN {name} {declaration}"))
         conn.execute(text("DROP INDEX IF EXISTS one_active_training_per_profile"))
         conn.execute(text("CREATE TABLE IF NOT EXISTS schema_versions (name VARCHAR PRIMARY KEY)"))
-        student_columns = {c["name"] for c in inspect(engine).get_columns("telegram_students")}
+        student_columns = {c["name"] for c in inspect(conn).get_columns("telegram_students")}
         if "blocked" not in student_columns:
             conn.execute(text("ALTER TABLE telegram_students ADD COLUMN blocked BOOLEAN NOT NULL DEFAULT 0"))
         if "blocked_invite_token" not in student_columns:
             conn.execute(text("ALTER TABLE telegram_students ADD COLUMN blocked_invite_token VARCHAR(96)"))
+        if "telegram_progress" in inspect(conn).get_table_names():
+            tp_columns = {c["name"] for c in inspect(conn).get_columns("telegram_progress")}
+            if "wrong_attempts" not in tp_columns:
+                conn.execute(text("ALTER TABLE telegram_progress ADD COLUMN wrong_attempts INTEGER NOT NULL DEFAULT 0"))
+                conn.execute(text(
+                    "UPDATE telegram_progress SET wrong_attempts = "
+                    "CASE WHEN correct THEN CASE WHEN attempts > 1 THEN attempts - 1 ELSE 0 END ELSE attempts END"
+                ))
         if not conn.scalar(text("SELECT name FROM schema_versions WHERE name = 'per_list_training_locks'")):
             # Existing active sessions keep their answers and now lock their own
             # source lists instead of the entire profile. Old schema fixtures may
