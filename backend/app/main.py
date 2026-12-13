@@ -172,12 +172,16 @@ def library(db: Session = Depends(get_db), user=Depends(auth.current_user)):
     for item in db.scalars(select(m.Item).join(m.TaskList).join(m.Folder).where(m.Folder.owner_id == user.id)):
         counts[item.list_id]["count"] += 1
         counts[item.list_id]["review"] += int(item.needs_review)
-    return {"folders": [{"id": f.id, "name": f.name, "category": f.category} for f in folders],
+    return {"folders": [{"id": f.id, "name": f.name, "category": f.category, "parent_id": f.parent_id} for f in folders],
             "lists": [{"id": t.id, "folder_id": t.folder_id, "name": t.name, "updated_at": t.updated_at, **counts[t.id]} for t in lists]}
 
 
 @app.post("/api/folders", status_code=201)
 def create_folder(data: s.FolderInput, db: Session = Depends(get_db), user=Depends(auth.current_user)):
+    if data.parent_id is not None:
+        parent = owned(m.Folder, data.parent_id, user, db)
+        if parent.category != data.category:
+            raise HTTPException(422, "Нельзя создать папку внутри папки другой категории.")
     folder = m.Folder(owner_id=user.id, **data.model_dump())
     db.add(folder)
     db.commit()
@@ -190,6 +194,23 @@ def rename_folder(folder_id: int, data: s.NameInput, db: Session = Depends(get_d
     folder.name = data.name
     db.commit()
     return {"id": folder.id}
+
+
+@app.patch("/api/folders/{folder_id}/move")
+def move_folder(folder_id: int, data: s.FolderMoveInput, db: Session = Depends(get_db), user=Depends(auth.current_user)):
+    folder = owned(m.Folder, folder_id, user, db)
+    if data.parent_id is not None:
+        target = owned(m.Folder, data.parent_id, user, db)
+        if target.category != folder.category:
+            raise HTTPException(422, "Нельзя переместить папку в другую категорию.")
+        curr = target
+        while curr is not None:
+            if curr.id == folder.id:
+                raise HTTPException(422, "Нельзя переместить папку внутрь самой себя или её подпапки.")
+            curr = db.get(m.Folder, curr.parent_id) if curr.parent_id is not None else None
+    folder.parent_id = data.parent_id
+    db.commit()
+    return {"id": folder.id, "parent_id": folder.parent_id}
 
 
 @app.delete("/api/folders/{folder_id}", status_code=204)
@@ -266,6 +287,17 @@ def update_list(list_id: int, data: s.ListInput, db: Session = Depends(get_db), 
     replace_items(task_list, entries, db)
     db.commit()
     return {"id": task_list.id}
+
+
+@app.patch("/api/lists/{list_id}/move")
+def move_list(list_id: int, data: s.ListMoveInput, db: Session = Depends(get_db), user=Depends(auth.current_user)):
+    task_list, src_folder = owned_list(list_id, user, db)
+    target_folder = owned(m.Folder, data.folder_id, user, db)
+    if target_folder.category != src_folder.category:
+        raise HTTPException(422, "Нельзя переместить список в папку другой категории.")
+    task_list.folder_id = target_folder.id
+    db.commit()
+    return {"id": task_list.id, "folder_id": task_list.folder_id}
 
 
 @app.delete("/api/lists/{list_id}", status_code=204)

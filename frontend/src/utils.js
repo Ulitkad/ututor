@@ -88,6 +88,10 @@ export function listLabel(count) {
   const n = count % 100
   return n >= 11 && n <= 14 ? 'списков' : count % 10 === 1 ? 'список' : count % 10 >= 2 && count % 10 <= 4 ? 'списка' : 'списков'
 }
+export function folderLabel(count) {
+  const n = count % 100
+  return n >= 11 && n <= 14 ? 'папок' : count % 10 === 1 ? 'папка' : count % 10 >= 2 && count % 10 <= 4 ? 'папки' : 'папок'
+}
 export function timesWord(count) {
   const n = count % 100
   return n >= 11 && n <= 14 ? 'раз' : count % 10 >= 2 && count % 10 <= 4 ? 'раза' : 'раз'

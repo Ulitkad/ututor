@@ -58,4 +58,26 @@ describe('folder-based list picker modal', () => {
     expect(text).toContain('Все списки уже добавлены')
     expect(text).toContain('Прикрепить · 0')
   })
+
+  it('aggregates nested subfolder lists onto root folder cards', async () => {
+    const nestedFolders = [
+      { id: 1, name: '11 класс', category: 'spelling', parent_id: null },
+      { id: 2, name: 'ЕГЭ', category: 'spelling', parent_id: 1 },
+    ]
+    const nestedLists = [
+      { id: 10, folder_id: 2, name: 'Задание 9', count: 15, review: 0 },
+    ]
+    const text = await renderPicker({
+      title: 'Назначить списки',
+      subtitle: 'Группа 11А',
+      folders: nestedFolders,
+      lists: nestedLists,
+      excludedIds: [],
+      initialCategory: 'spelling',
+      actionLabel: 'Назначить',
+    })
+    expect(text).toContain('11 класс')
+    expect(text).toContain('1 список · 15 заданий')
+    expect(text).not.toContain('ЕГЭ')
+  })
 })

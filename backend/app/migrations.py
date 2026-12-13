@@ -20,6 +20,9 @@ def migrate(engine, db):
                 conn.execute(text(f"ALTER TABLE training_sessions ADD COLUMN {name} {declaration}"))
         conn.execute(text("DROP INDEX IF EXISTS one_active_training_per_profile"))
         conn.execute(text("CREATE TABLE IF NOT EXISTS schema_versions (name VARCHAR PRIMARY KEY)"))
+        folder_columns = {c["name"] for c in inspect(conn).get_columns("folders")}
+        if "parent_id" not in folder_columns:
+            conn.execute(text("ALTER TABLE folders ADD COLUMN parent_id INTEGER REFERENCES folders(id) ON DELETE CASCADE"))
         student_columns = {c["name"] for c in inspect(conn).get_columns("telegram_students")}
         if "blocked" not in student_columns:
             conn.execute(text("ALTER TABLE telegram_students ADD COLUMN blocked BOOLEAN NOT NULL DEFAULT 0"))

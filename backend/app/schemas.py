@@ -34,6 +34,15 @@ class NameInput(BaseModel):
 
 class FolderInput(NameInput):
     category: Literal["stress", "spelling", "grammar"]
+    parent_id: int | None = None
+
+
+class FolderMoveInput(BaseModel):
+    parent_id: int | None = None
+
+
+class ListMoveInput(BaseModel):
+    folder_id: int
 
 
 class ListInput(NameInput):

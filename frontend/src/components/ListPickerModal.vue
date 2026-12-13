@@ -48,14 +48,43 @@ watch(
 )
 
 const currentCategory = computed(() => categoryById(activeCategory.value))
-const currentFolder = computed(() => props.folders.find(f => f.id === activeFolderId.value) || null)
+const folderMap = computed(() => new Map(props.folders.map(f => [f.id, f])))
+const currentFolder = computed(() => folderMap.value.get(activeFolderId.value) || null)
 const categoryFolders = computed(() => props.folders.filter(f => f.category === activeCategory.value))
+const breadcrumbPath = computed(() => {
+  const path = []
+  const seen = new Set()
+  let curr = currentFolder.value
+  while (curr && !seen.has(curr.id)) {
+    seen.add(curr.id)
+    path.unshift(curr)
+    curr = curr.parent_id != null ? folderMap.value.get(curr.parent_id) : null
+  }
+  return path
+})
+
+function descendantFolderIds(rootId) {
+  const ids = new Set([rootId])
+  let added = true
+  while (added) {
+    added = false
+    for (const f of props.folders) {
+      if (f.parent_id != null && ids.has(f.parent_id) && !ids.has(f.id)) {
+        ids.add(f.id)
+        added = true
+      }
+    }
+  }
+  return ids
+}
 
 function folderAllLists(folderId) {
-  return props.lists.filter(l => l.folder_id === folderId)
+  const ids = descendantFolderIds(folderId)
+  return props.lists.filter(l => ids.has(l.folder_id))
 }
 function folderAvailableLists(folderId) {
-  return availableLists.value.filter(l => l.folder_id === folderId)
+  const ids = descendantFolderIds(folderId)
+  return availableLists.value.filter(l => ids.has(l.folder_id))
 }
 function folderAvailableTasks(folderId) {
   return folderAvailableLists(folderId).reduce((sum, l) => sum + l.count, 0)
@@ -72,15 +101,20 @@ function categorySelectedCount(catId) {
   return availableLists.value.filter(l => folderIds.has(l.folder_id) && selectedIds.value.has(l.id)).length
 }
 
+const currentChildFolders = computed(() =>
+  categoryFolders.value.filter(f => (f.parent_id ?? null) === (activeFolderId.value ?? null)),
+)
 const visibleFolders = computed(() => {
   const q = search.value.trim().toLowerCase()
-  if (!q) return categoryFolders.value
-  return categoryFolders.value.filter(
+  if (!q) return currentChildFolders.value
+  return currentChildFolders.value.filter(
     f => f.name.toLowerCase().includes(q) || folderAvailableLists(f.id).some(l => l.name.toLowerCase().includes(q)),
   )
 })
 
-const availableInCurrentFolder = computed(() => (activeFolderId.value ? folderAvailableLists(activeFolderId.value) : []))
+const availableInCurrentFolder = computed(() =>
+  activeFolderId.value ? availableLists.value.filter(l => l.folder_id === activeFolderId.value) : [],
+)
 const visibleLists = computed(() => {
   const q = search.value.trim().toLowerCase()
   return q ? availableInCurrentFolder.value.filter(l => l.name.toLowerCase().includes(q)) : availableInCurrentFolder.value
@@ -145,8 +179,17 @@ function submit() {
               <Icon name="ArrowLeft" :size="14" />
               <span>{{ currentCategory.name }}</span>
             </button>
-            <Icon name="ChevronRight" :size="13" />
-            <span class="picker-current-folder">{{ currentFolder?.name }}</span>
+            <template v-for="(crumb, index) in breadcrumbPath" :key="crumb.id">
+              <Icon name="ChevronRight" :size="13" />
+              <button
+                v-if="index < breadcrumbPath.length - 1"
+                type="button"
+                @click="openFolder(crumb.id)"
+              >
+                {{ crumb.name }}
+              </button>
+              <span v-else class="picker-current-folder">{{ crumb.name }}</span>
+            </template>
           </div>
           <div v-else class="picker-section-title">
             <strong>Папки и классы</strong>
@@ -208,6 +251,38 @@ function submit() {
           </template>
 
           <template v-else>
+            <div v-if="visibleFolders.length" class="folder-grid picker-folder-grid mb-4">
+              <article
+                v-for="folder in visibleFolders"
+                :key="folder.id"
+                class="folder-card card picker-folder-card"
+                :class="{
+                  'has-selected': folderSelectedCount(folder.id) > 0,
+                  'is-empty': folderAvailableLists(folder.id).length === 0,
+                }"
+              >
+                <button type="button" class="folder-main" @click="openFolder(folder.id)">
+                  <span v-if="folderSelectedCount(folder.id)" class="badge picker-folder-badge">
+                    <Icon name="Check" :size="11" />Выбрано: {{ folderSelectedCount(folder.id) }}
+                  </span>
+                  <div class="folder-illustration"></div>
+                  <h3>{{ folder.name }}</h3>
+                  <p class="folder-meta">
+                    <template v-if="folderAvailableLists(folder.id).length">
+                      {{ folderAvailableLists(folder.id).length }} {{ listLabel(folderAvailableLists(folder.id).length) }}<span class="mx-2 text-slate-300">·</span>{{ folderAvailableTasks(folder.id) }} {{ taskLabel(folderAvailableTasks(folder.id)) }}
+                    </template>
+                    <template v-else-if="folderAllLists(folder.id).length">
+                      Все списки уже добавлены
+                    </template>
+                    <template v-else>
+                      В папке нет списков
+                    </template>
+                  </p>
+                  <Icon class="folder-arrow" name="ChevronRight" :size="15" />
+                </button>
+              </article>
+            </div>
+
             <template v-if="availableInCurrentFolder.length">
               <div class="picker-list-bar">
                 <span class="muted">{{ visibleLists.length }} {{ listLabel(visibleLists.length) }} доступно</span>
@@ -260,7 +335,7 @@ function submit() {
               </p>
             </template>
 
-            <div v-else class="picker-empty-folder">
+            <div v-else-if="!visibleFolders.length" class="picker-empty-folder">
               <EmptyState
                 icon="FileText"
                 :title="folderAllLists(activeFolderId).length ? 'Все списки уже добавлены' : 'В папке нет списков'"

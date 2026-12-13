@@ -258,3 +258,54 @@ def test_combined_training_locks_each_source_list(client, admin):
                            json={"list_id": source, "item_ids": [item]}).status_code == 409
     post(client, f"/sessions/{combined['id']}/finish", admin)
     post(client, f"/profiles/{profile_id}/sessions", admin, list_id=other["id"], item_ids=[item_id])
+
+
+def test_nested_folders_and_move_operations(client, admin):
+    root_a = post(client, "/folders", admin, name="11 класс", category="spelling")["id"]
+    root_b = post(client, "/folders", admin, name="10 класс", category="spelling")["id"]
+    other_cat = post(client, "/folders", admin, name="Ударения", category="stress")["id"]
+
+    # Create nested subfolder
+    sub = post(client, "/folders", admin, name="ЕГЭ", category="spelling", parent_id=root_a)["id"]
+    grandchild = post(client, "/folders", admin, name="Задание 9", category="spelling", parent_id=sub)["id"]
+
+    # Reject creating subfolder in another category
+    assert client.post("/api/folders", headers=admin,
+                       json={"name": "Bad", "category": "stress", "parent_id": root_a}).status_code == 422
+
+    # Create list in grandchild
+    task_list = post(client, f"/folders/{grandchild}/lists", admin, name="Корни", raw="Ж(е,и)лезо")["id"]
+
+    # Verify library returns parent_id
+    lib = client.get("/api/library", headers=admin).json()
+    folders_by_id = {f["id"]: f for f in lib["folders"]}
+    assert folders_by_id[root_a]["parent_id"] is None
+    assert folders_by_id[sub]["parent_id"] == root_a
+    assert folders_by_id[grandchild]["parent_id"] == sub
+
+    # Move list up to parent folder (..)
+    res = client.patch(f"/api/lists/{task_list}/move", headers=admin, json={"folder_id": sub})
+    assert res.status_code == 200
+    assert res.json() == {"id": task_list, "folder_id": sub}
+
+    # Reject moving list to another category
+    assert client.patch(f"/api/lists/{task_list}/move", headers=admin, json={"folder_id": other_cat}).status_code == 422
+
+    # Reject moving folder into itself or its descendant (cycle protection)
+    assert client.patch(f"/api/folders/{root_a}/move", headers=admin, json={"parent_id": root_a}).status_code == 422
+    assert client.patch(f"/api/folders/{root_a}/move", headers=admin, json={"parent_id": grandchild}).status_code == 422
+    # Reject moving folder across categories
+    assert client.patch(f"/api/folders/{sub}/move", headers=admin, json={"parent_id": other_cat}).status_code == 422
+
+    # Move subfolder into root_b, then back to category root (parent_id=None)
+    res = client.patch(f"/api/folders/{sub}/move", headers=admin, json={"parent_id": root_b})
+    assert res.status_code == 200 and res.json()["parent_id"] == root_b
+
+    res = client.patch(f"/api/folders/{sub}/move", headers=admin, json={"parent_id": None})
+    assert res.status_code == 200 and res.json()["parent_id"] is None
+
+    # Deleting parent folder cascades to nested subfolder and list
+    assert client.delete(f"/api/folders/{sub}", headers=admin).status_code == 204
+    lib_after = client.get("/api/library", headers=admin).json()
+    assert all(f["id"] not in {sub, grandchild} for f in lib_after["folders"])
+    assert all(l["id"] != task_list for l in lib_after["lists"])
