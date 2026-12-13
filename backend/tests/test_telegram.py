@@ -121,6 +121,7 @@ def test_telegram_invite_homework_mini_app_and_reset(client, teacher, monkeypatc
     list_progress = client.get(f"/api/homework/{profile['id']}/lists/{task_list['id']}/progress", headers=teacher).json()
     assert list_progress["students"][0]["items"][0]["status"] == "mistake"
     assert list_progress["students"][0]["items"][0]["wrong_attempts"] == 1
+    assert list_progress["students"][0]["items"][0]["first_wrong_choices"] == [""]
 
     # Resuming returns the same active session; missing again keeps cycling until answered right.
     resumed = client.post(f"/api/telegram/assignments/{assignment['id']}/sessions", headers=headers).json()
@@ -148,6 +149,7 @@ def test_telegram_invite_homework_mini_app_and_reset(client, teacher, monkeypatc
     assert (student_row["correct"], student_row["clean"], student_row["fixed"], student_row["mistakes"]) == (1, 0, 1, 0)
     assert student_row["items"][0]["status"] == "fixed"
     assert (student_row["items"][0]["attempts"], student_row["items"][0]["wrong_attempts"]) == (3, 2)
+    assert student_row["items"][0]["first_wrong_choices"] == [""]
 
     assert client.delete(f"/api/telegram/students/{student['id']}", headers=teacher).status_code == 204
     assert client.get("/api/telegram/me", headers=headers).status_code == 403

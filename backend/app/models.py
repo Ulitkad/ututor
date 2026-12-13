@@ -167,6 +167,7 @@ class TelegramProgress(Base):
     correct: Mapped[bool]
     attempts: Mapped[int] = mapped_column(default=1)
     wrong_attempts: Mapped[int] = mapped_column(default=0)
+    first_wrong_choices: Mapped[list | None] = mapped_column(JSON, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
 
 

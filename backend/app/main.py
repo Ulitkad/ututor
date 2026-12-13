@@ -633,6 +633,7 @@ def student_list_stats(items, progress, include_items=False):
             "status": status,
             "attempts": entry.attempts if entry else 0,
             "wrong_attempts": wrong_attempts,
+            "first_wrong_choices": entry.first_wrong_choices if entry else None,
             "updated_at": entry.updated_at if entry else None,
         })
     return {**summary, "items": rows}
@@ -1157,6 +1158,8 @@ def answer_telegram_session(session_id: str, data: s.TelegramAnswerInput, reques
             progress.attempts += 1
             if not is_correct:
                 progress.wrong_attempts = (progress.wrong_attempts or 0) + 1
+                if progress.first_wrong_choices is None:
+                    progress.first_wrong_choices = list(data.choices)
             progress.updated_at = m.now()
         else:
             db.add(m.TelegramProgress(
@@ -1165,6 +1168,7 @@ def answer_telegram_session(session_id: str, data: s.TelegramAnswerInput, reques
                 correct=is_correct,
                 attempts=1,
                 wrong_attempts=0 if is_correct else 1,
+                first_wrong_choices=None if is_correct else list(data.choices),
             ))
         if not is_correct:
             has_pending_retry = any(

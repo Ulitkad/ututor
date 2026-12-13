@@ -78,4 +78,76 @@ describe('teacher student word list breakdown', () => {
     expect(rawText).not.toContain('опасный')
     expect(rawText).not.toContain('собака')
   })
+
+  it('never emits bare Tailwind "fixed" class on filter pills, word rows, or badges', async () => {
+    const { html } = await renderWords({ items, category: 'spelling' })
+    const classLists = [...html.matchAll(/class="([^"]*)"/g)].map(m => m[1].split(/\s+/))
+    expect(classLists.some(tokens => tokens.includes('fixed'))).toBe(false)
+    expect(html).toContain('filter-fixed')
+    expect(html).toContain('status-fixed')
+  })
+
+  it('displays initial wrong answer for fixed and mistake items across stress, spelling, and grammar', async () => {
+    const stressItems = [
+      {
+        id: 10,
+        source: 'каталОг',
+        solution: 'катало́г',
+        data: { word: 'каталог', stress: 5 },
+        status: 'fixed',
+        wrong_attempts: 1,
+        first_wrong_choices: [3],
+      },
+      {
+        id: 11,
+        source: 'звонИт',
+        solution: 'звони́т',
+        data: { word: 'звонит', stress: 4 },
+        status: 'mistake',
+        wrong_attempts: 1,
+        first_wrong_choices: [2],
+      },
+    ]
+    const stressRes = await renderWords({ items: stressItems, category: 'stress' })
+    expect(stressRes.rawText).toContain('ката\u0301лог')
+    expect(stressRes.rawText).toContain('зво\u0301нит')
+
+    const spellingItems = [
+      {
+        id: 20,
+        source: 'к(о,а)рова',
+        solution: 'корова',
+        data: { parts: [{ text: 'к' }, { hint: '', options: ['о', 'а'], correct: 'о' }, { text: 'рова' }] },
+        status: 'fixed',
+        wrong_attempts: 1,
+        first_wrong_choices: ['а'],
+      },
+      {
+        id: 21,
+        source: 'мыш(ь,)',
+        solution: 'мышь',
+        data: { parts: [{ text: 'мыш' }, { hint: '', options: ['ь', ''], correct: 'ь' }] },
+        status: 'mistake',
+        wrong_attempts: 1,
+        first_wrong_choices: [''],
+      },
+    ]
+    const spellingRes = await renderWords({ items: spellingItems, category: 'spelling' })
+    expect(spellingRes.rawText).toContain('карова')
+    expect(spellingRes.rawText).toContain('мыш∅')
+
+    const grammarItems = [
+      {
+        id: 30,
+        source: 'Он (хороший|лучше,более лучше) прежнего.',
+        solution: 'Он лучше прежнего.',
+        data: { parts: [{ text: 'Он ' }, { hint: 'хороший', options: ['лучше', 'более лучше'], correct: 'лучше' }, { text: ' прежнего.' }] },
+        status: 'fixed',
+        wrong_attempts: 1,
+        first_wrong_choices: ['более лучше'],
+      },
+    ]
+    const grammarRes = await renderWords({ items: grammarItems, category: 'grammar' })
+    expect(grammarRes.text).toContain('Ответ ученика: более лучше')
+  })
 })

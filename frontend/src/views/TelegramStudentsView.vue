@@ -147,9 +147,9 @@ function displayName(student) { return student.name || 'Ученик Telegram' }
                 <span>{{ student.homework.correct }} / {{ student.homework.total }} слов</span>
               </div>
               <div class="student-mini-bar">
-                <span class="clean" :style="{ width: percentage(student.homework.clean, student.homework.total) + '%' }"></span>
-                <span class="fixed" :style="{ width: percentage(student.homework.fixed, student.homework.total) + '%' }"></span>
-                <span class="mistake" :style="{ width: percentage(student.homework.mistakes, student.homework.total) + '%' }"></span>
+                <span class="seg-clean" :style="{ width: percentage(student.homework.clean, student.homework.total) + '%' }"></span>
+                <span class="seg-fixed" :style="{ width: percentage(student.homework.fixed, student.homework.total) + '%' }"></span>
+                <span class="seg-mistake" :style="{ width: percentage(student.homework.mistakes, student.homework.total) + '%' }"></span>
               </div>
               <div class="student-progress-foot">
                 <span v-if="student.homework.with_mistakes" class="trouble-note">
@@ -247,9 +247,9 @@ function displayName(student) { return student.name || 'Ученик Telegram' }
   display: flex;
 }
 .student-mini-bar span { height: 100%; transition: width 0.25s ease; }
-.student-mini-bar .clean { background: #52b795; }
-.student-mini-bar .fixed { background: #f0a44c; }
-.student-mini-bar .mistake { background: #e68292; }
+.student-mini-bar .seg-clean { background: #52b795; }
+.student-mini-bar .seg-fixed { background: #f0a44c; }
+.student-mini-bar .seg-mistake { background: #e68292; }
 .student-progress-foot,
 .student-no-homework {
   display: flex;

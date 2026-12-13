@@ -1,6 +1,7 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
 import TaskPreview from './TaskPreview.vue'
+import { displayOption, displayText, taskSegments } from '../utils'
 
 const props = defineProps({
   items: { type: Array, default: () => [] },
@@ -72,6 +73,42 @@ function statusIcon(status) {
   if (status === 'mistake') return 'X'
   return 'Circle'
 }
+
+function hasInitialWrongAnswer(item) {
+  return (item.status === 'fixed' || item.status === 'mistake')
+    && Array.isArray(item.first_wrong_choices)
+    && item.first_wrong_choices.length > 0
+}
+
+function wrongStressSegments(item) {
+  const chosen = item.first_wrong_choices?.[0]
+  if (typeof chosen !== 'number') return []
+  return taskSegments(item).map(seg => ('letter' in seg ? { ...seg, isWrongStress: seg.letter === chosen } : seg))
+}
+
+function wrongSpellingSegments(item) {
+  const choices = item.first_wrong_choices || []
+  return taskSegments(item).map(seg => {
+    if (!('gap' in seg)) return seg
+    const chosen = choices[seg.gap]
+    if (chosen === undefined) return seg
+    const isWrong = displayText(String(chosen)) !== displayText(String(seg.part.correct))
+    return { ...seg, chosen: String(chosen), isWrong }
+  })
+}
+
+function wrongGrammarChoices(item) {
+  const choices = item.first_wrong_choices || []
+  const gaps = (item.data?.parts || []).filter(p => 'options' in p)
+  return gaps
+    .map((gap, index) => {
+      const chosen = choices[index]
+      if (chosen === undefined) return null
+      const isWrong = displayText(String(chosen)) !== displayText(String(gap.correct))
+      return { chosen: String(chosen), isWrong }
+    })
+    .filter(Boolean)
+}
 </script>
 
 <template>
@@ -83,7 +120,7 @@ function statusIcon(status) {
           :key="tab.id"
           type="button"
           class="filter-pill"
-          :class="[tab.id, { active: filter === tab.id }]"
+          :class="[`filter-${tab.id}`, { active: filter === tab.id }]"
           @click="filter = tab.id"
         >
           <span>{{ tab.label }}</span>
@@ -104,7 +141,7 @@ function statusIcon(status) {
     </div>
 
     <div v-if="filteredItems.length" class="word-list">
-      <article v-for="item in filteredItems" :key="item.id" class="word-row" :class="item.status">
+      <article v-for="item in filteredItems" :key="item.id" class="word-row" :class="`status-${item.status}`">
         <span class="word-state-icon">
           <Icon :name="statusIcon(item.status)" :size="15" />
         </span>
@@ -112,9 +149,15 @@ function statusIcon(status) {
           <div class="word-preview-line">
             <TaskPreview :item="item" :category="category" :solution="showSolution" />
           </div>
+          <div v-if="hasInitialWrongAnswer(item)" class="student-answer-line">
+            <span class="student-answer-label">Ответ ученика:</span>
+            <span v-if="category === 'stress'" class="student-answer-value stress-answer"><template v-for="(seg, idx) in wrongStressSegments(item)" :key="idx"><span v-if="'explanation' in seg" class="task-explanation">[{{ seg.explanation }}]</span><span v-else-if="'text' in seg">{{ seg.text }}</span><span v-else-if="seg.isWrongStress" class="wrong-mark">{{ seg.value + '\u0301' }}</span><span v-else>{{ seg.value }}</span></template></span>
+            <span v-else-if="category === 'grammar'" class="student-answer-value"><template v-for="(entry, idx) in wrongGrammarChoices(item)" :key="idx"><span v-if="idx" class="grammar-sep">·</span><span :class="{ 'wrong-mark': entry.isWrong }">{{ displayOption(entry.chosen) }}</span></template></span>
+            <span v-else class="student-answer-value"><template v-for="(seg, idx) in wrongSpellingSegments(item)" :key="idx"><span v-if="'explanation' in seg" class="task-explanation">[{{ seg.explanation }}]</span><span v-else-if="'text' in seg">{{ seg.text }}</span><span v-else-if="seg.isWrong" class="wrong-mark">{{ displayOption(seg.chosen) }}</span><span v-else>{{ seg.chosen }}</span></template></span>
+          </div>
           <small class="word-meta">{{ statusLabel(item) }}</small>
         </div>
-        <span class="word-badge" :class="item.status">
+        <span class="word-badge" :class="`status-${item.status}`">
           {{
             item.status === 'correct'
               ? 'С 1-го раза'
@@ -225,15 +268,15 @@ function statusIcon(status) {
   background: #f1f5f9;
   color: #94a3b8;
 }
-.word-row.correct .word-state-icon {
+.word-row.status-correct .word-state-icon {
   background: #e8f8f1;
   color: #369771;
 }
-.word-row.fixed .word-state-icon {
+.word-row.status-fixed .word-state-icon {
   background: #fff7ed;
   color: #c26a1b;
 }
-.word-row.mistake .word-state-icon {
+.word-row.status-mistake .word-state-icon {
   background: #fff0f2;
   color: #d66879;
 }
@@ -245,6 +288,42 @@ function statusIcon(status) {
   font-size: 16px;
   color: #1e2f44;
   overflow-wrap: anywhere;
+}
+.student-answer-line {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+  font-size: 14px;
+  color: #5b6d80;
+}
+.student-answer-label {
+  font-size: 13px;
+  color: #8496a9;
+}
+.student-answer-value {
+  font-weight: 500;
+  color: #2c3e52;
+  overflow-wrap: anywhere;
+}
+.student-answer-value.stress-answer {
+  font-size: 16px;
+  letter-spacing: 0.3px;
+}
+.wrong-mark {
+  color: #cf3d56;
+  font-weight: 650;
+  background: #fff0f2;
+  border-radius: 4px;
+  padding: 0 3px;
+}
+.student-answer-value.stress-answer .wrong-mark {
+  padding: 0 2px;
+}
+.grammar-sep {
+  color: #94a3b8;
+  margin: 0 4px;
 }
 .word-meta {
   display: block;
@@ -262,15 +341,15 @@ function statusIcon(status) {
   background: #f3f6fa;
   color: #7d8ea3;
 }
-.word-badge.correct {
+.word-badge.status-correct {
   background: #ecfdf5;
   color: #369771;
 }
-.word-badge.fixed {
+.word-badge.status-fixed {
   background: #fff7ed;
   color: #c26a1b;
 }
-.word-badge.mistake {
+.word-badge.status-mistake {
   background: #fff1f2;
   color: #d66879;
 }

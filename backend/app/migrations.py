@@ -33,6 +33,33 @@ def migrate(engine, db):
                     "UPDATE telegram_progress SET wrong_attempts = "
                     "CASE WHEN correct THEN CASE WHEN attempts > 1 THEN attempts - 1 ELSE 0 END ELSE attempts END"
                 ))
+            if "first_wrong_choices" not in tp_columns:
+                conn.execute(text("ALTER TABLE telegram_progress ADD COLUMN first_wrong_choices JSON"))
+                if "telegram_training_sessions" in inspect(conn).get_table_names():
+                    seen = {}
+                    rows = conn.execute(text(
+                        "SELECT student_id, items, answers FROM telegram_training_sessions ORDER BY created_at ASC, id ASC"
+                    )).all()
+                    for student_id, raw_items, raw_answers in rows:
+                        items_list = json.loads(raw_items) if isinstance(raw_items, str) else (raw_items or [])
+                        answers_dict = json.loads(raw_answers) if isinstance(raw_answers, str) else (raw_answers or {})
+                        for snap in items_list:
+                            key = snap.get("key")
+                            item_id = snap.get("id")
+                            if not key or item_id is None or (student_id, item_id) in seen:
+                                continue
+                            ans = answers_dict.get(key)
+                            partial = answers_dict.get(f"partial:{key}")
+                            if isinstance(ans, dict) and ans.get("correct") is False and isinstance(partial, list) and partial:
+                                seen[(student_id, item_id)] = partial
+                    for (student_id, item_id), choices in seen.items():
+                        conn.execute(
+                            text(
+                                "UPDATE telegram_progress SET first_wrong_choices = :choices "
+                                "WHERE student_id = :sid AND item_id = :iid AND first_wrong_choices IS NULL"
+                            ),
+                            {"choices": json.dumps(choices, ensure_ascii=False), "sid": student_id, "iid": item_id},
+                        )
         if not conn.scalar(text("SELECT name FROM schema_versions WHERE name = 'per_list_training_locks'")):
             # Existing active sessions keep their answers and now lock their own
             # source lists instead of the entire profile. Old schema fixtures may

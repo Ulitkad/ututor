@@ -87,3 +87,42 @@ def test_telegram_progress_wrong_attempts_upgrade(tmp_path):
         rows_after = db.execute(text("SELECT item_id, wrong_attempts FROM telegram_progress ORDER BY item_id")).all()
         assert rows_after == [(10, 0), (11, 2), (12, 2)]
     engine.dispose()
+
+
+def test_telegram_progress_first_wrong_choices_backfill(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'telegram_choices.db'}")
+    with engine.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE telegram_progress ("
+            "id INTEGER PRIMARY KEY, student_id INTEGER NOT NULL, item_id INTEGER NOT NULL, "
+            "correct BOOLEAN NOT NULL, attempts INTEGER NOT NULL DEFAULT 1, "
+            "wrong_attempts INTEGER NOT NULL DEFAULT 0, updated_at DATETIME)"
+        ))
+        conn.execute(text(
+            "CREATE TABLE telegram_training_sessions ("
+            "id VARCHAR(64) PRIMARY KEY, student_id INTEGER NOT NULL, assignment_id INTEGER NOT NULL, "
+            "items JSON NOT NULL, answers JSON NOT NULL, status VARCHAR NOT NULL, cursor INTEGER NOT NULL, "
+            "created_at DATETIME)"
+        ))
+        conn.execute(text("INSERT INTO telegram_progress (id, student_id, item_id, correct, attempts, wrong_attempts) VALUES (1, 1, 10, 1, 2, 1)"))
+        conn.execute(text("INSERT INTO telegram_progress (id, student_id, item_id, correct, attempts, wrong_attempts) VALUES (2, 1, 11, 0, 2, 2)"))
+        conn.execute(text("INSERT INTO telegram_progress (id, student_id, item_id, correct, attempts, wrong_attempts) VALUES (3, 1, 12, 1, 1, 0)"))
+        conn.execute(
+            text(
+                "INSERT INTO telegram_training_sessions (id, student_id, assignment_id, items, answers, status, cursor, created_at) "
+                "VALUES ('s1', 1, 1, :items, :answers, 'finished', 4, '2026-01-01 10:00:00')"
+            ),
+            {
+                "items": '[{"key":"k1","id":10},{"key":"k2","id":11},{"key":"k3","id":11},{"key":"k4","id":12}]',
+                "answers": '{"partial:k1":[3],"k1":{"correct":false},"partial:k2":["а"],"k2":{"correct":false},"partial:k3":["и"],"k3":{"correct":false},"partial:k4":["о"],"k4":{"correct":true}}',
+            },
+        )
+    Base.metadata.create_all(engine)
+    with Session(engine) as db:
+        migrate(engine, db)
+        rows = db.execute(text("SELECT item_id, first_wrong_choices FROM telegram_progress ORDER BY item_id")).all()
+        assert rows == [(10, "[3]"), (11, '["а"]'), (12, None)]
+        migrate(engine, db)
+        rows_after = db.execute(text("SELECT item_id, first_wrong_choices FROM telegram_progress ORDER BY item_id")).all()
+        assert rows_after == [(10, "[3]"), (11, '["а"]'), (12, None)]
+    engine.dispose()
