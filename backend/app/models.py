@@ -181,3 +181,19 @@ class TelegramTrainingSession(Base):
     status: Mapped[str] = mapped_column(default="active")
     cursor: Mapped[int] = mapped_column(default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class TelegramListPass(Base):
+    """Archived snapshot of a completed student pass through a task list."""
+    __tablename__ = "telegram_list_passes"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    student_id: Mapped[int] = mapped_column(ForeignKey("telegram_students.id", ondelete="CASCADE"), index=True)
+    list_id: Mapped[int] = mapped_column(ForeignKey("task_lists.id", ondelete="CASCADE"), index=True)
+    pass_number: Mapped[int] = mapped_column(default=1)
+    total: Mapped[int] = mapped_column(default=0)
+    correct: Mapped[int] = mapped_column(default=0)
+    clean: Mapped[int] = mapped_column(default=0)
+    fixed: Mapped[int] = mapped_column(default=0)
+    mistakes: Mapped[int] = mapped_column(default=0)
+    items_snapshot: Mapped[list] = mapped_column(JSON, default=list)
+    completed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)

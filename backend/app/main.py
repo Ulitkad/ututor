@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import Cookie, Depends, FastAPI, HTTPException, Request, Response, UploadFile
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.exc import StaleDataError
@@ -639,13 +639,72 @@ def student_list_stats(items, progress, include_items=False):
     return {**summary, "items": rows}
 
 
-def progress_summary(student_id, list_id, db, include_items=False):
+def serialize_pass_items(items_rows):
+    serialized = []
+    for row in items_rows:
+        entry = dict(row)
+        if entry.get("updated_at") is not None and hasattr(entry["updated_at"], "isoformat"):
+            entry["updated_at"] = entry["updated_at"].isoformat()
+        serialized.append(entry)
+    return serialized
+
+
+def progress_summary(student_id, list_id, db, include_items=False, include_passes=False):
     items = [item for item in db.scalars(select(m.Item).where(m.Item.list_id == list_id).order_by(m.Item.position)) if not item.needs_review]
     progress = {p.item_id: p for p in db.scalars(select(m.TelegramProgress).where(
         m.TelegramProgress.student_id == student_id,
         m.TelegramProgress.item_id.in_([item.id for item in items] or [-1]),
     ))}
-    return student_list_stats(items, progress, include_items=include_items)
+    stats = student_list_stats(items, progress, include_items=include_items or include_passes)
+    archived = list(db.scalars(select(m.TelegramListPass).where(
+        m.TelegramListPass.student_id == student_id,
+        m.TelegramListPass.list_id == list_id,
+    ).order_by(m.TelegramListPass.pass_number.asc(), m.TelegramListPass.id.asc())))
+    current_completed = stats["total"] > 0 and stats["correct"] == stats["total"]
+    completions = len(archived) + (1 if current_completed else 0)
+    result = {
+        **stats,
+        "completions": completions,
+        "completed": completions > 0,
+        "current_completed": current_completed,
+    }
+    if not include_items and "items" in result:
+        result.pop("items")
+    if include_passes:
+        passes = []
+        for p in archived:
+            passes.append({
+                "id": f"pass-{p.id}",
+                "pass_number": p.pass_number,
+                "status": "completed",
+                "completed_at": p.completed_at,
+                "total": p.total,
+                "correct": p.correct,
+                "clean": p.clean,
+                "fixed": p.fixed,
+                "mistakes": p.mistakes,
+                "with_mistakes": p.fixed + p.mistakes,
+                "remaining": max(0, p.total - p.correct - p.mistakes),
+                "items": p.items_snapshot or [],
+            })
+        current_updated_at = max((p.updated_at for p in progress.values() if p.updated_at), default=None)
+        current_status = "completed" if current_completed else ("in_progress" if stats["correct"] > 0 or stats["mistakes"] > 0 else "new")
+        passes.append({
+            "id": "current",
+            "pass_number": len(archived) + 1,
+            "status": current_status,
+            "completed_at": current_updated_at if current_completed else None,
+            "total": stats["total"],
+            "correct": stats["correct"],
+            "clean": stats["clean"],
+            "fixed": stats["fixed"],
+            "mistakes": stats["mistakes"],
+            "with_mistakes": stats["with_mistakes"],
+            "remaining": stats["remaining"],
+            "items": stats.get("items", []),
+        })
+        result["passes"] = passes
+    return result
 
 
 def students_overview_json(students, user, db):
@@ -683,6 +742,12 @@ def students_overview_json(students, user, db):
         m.TelegramProgress.item_id.in_(all_item_ids or [-1]),
     )):
         progress_by_student[p.student_id][p.item_id] = p
+    archived_counts = defaultdict(int)
+    for sid, lid in db.execute(select(m.TelegramListPass.student_id, m.TelegramListPass.list_id).where(
+        m.TelegramListPass.student_id.in_(student_ids),
+        m.TelegramListPass.list_id.in_(list_ids or {-1}),
+    )).all():
+        archived_counts[(sid, lid)] += 1
     output = []
     for student in students:
         assigned_list_ids = list(dict.fromkeys(
@@ -692,7 +757,9 @@ def students_overview_json(students, user, db):
                   "correct": 0, "clean": 0, "fixed": 0, "mistakes": 0, "with_mistakes": 0, "remaining": 0}
         for lid in assigned_list_ids:
             stats = student_list_stats(items_by_list[lid], progress_by_student[student.id])
-            if stats["total"] > 0 and stats["correct"] == stats["total"]:
+            current_completed = stats["total"] > 0 and stats["correct"] == stats["total"]
+            completions = archived_counts[(student.id, lid)] + (1 if current_completed else 0)
+            if completions > 0:
                 totals["lists_completed"] += 1
             for key in ("total", "correct", "clean", "fixed", "mistakes", "with_mistakes", "remaining"):
                 totals[key] += stats[key]
@@ -782,8 +849,8 @@ def telegram_student_progress(student_id: int, db: Session = Depends(get_db), us
                "correct": 0, "clean": 0, "fixed": 0, "mistakes": 0, "with_mistakes": 0, "remaining": 0}
     for list_id, info in by_list.items():
         task_list, folder = db.execute(select(m.TaskList, m.Folder).join(m.Folder).where(m.TaskList.id == list_id)).one()
-        stats = progress_summary(student.id, list_id, db, include_items=True)
-        completed = stats["total"] > 0 and stats["correct"] == stats["total"]
+        stats = progress_summary(student.id, list_id, db, include_items=True, include_passes=True)
+        completed = stats["completed"]
         if completed:
             summary["lists_completed"] += 1
         for key in ("total", "correct", "clean", "fixed", "mistakes", "with_mistakes", "remaining"):
@@ -796,7 +863,6 @@ def telegram_student_progress(student_id: int, db: Session = Depends(get_db), us
             "folder": folder.name,
             "groups": info["groups"],
             "created_at": info["assignment"].created_at,
-            "completed": completed,
             **stats,
         })
     return {
@@ -907,20 +973,14 @@ def remove_homework_list(profile_id: int, list_id: int, db: Session = Depends(ge
 @app.get("/api/homework/{profile_id}/lists/{list_id}/progress")
 def homework_list_progress(profile_id: int, list_id: int, db: Session = Depends(get_db), user=Depends(auth.current_user)):
     assignment = homework_assignment_owned(profile_id, list_id, user, db)
-    items = [item for item in db.scalars(select(m.Item).where(m.Item.list_id == list_id).order_by(m.Item.position))
-             if not item.needs_review]
     members = list(db.scalars(select(m.TelegramStudent).join(m.HomeworkMembership, m.HomeworkMembership.student_id == m.TelegramStudent.id)
                              .where(m.HomeworkMembership.profile_id == profile_id, m.TelegramStudent.blocked.is_(False))
                              .order_by(m.TelegramStudent.created_at)))
     result = {"assignment": assignment_json(assignment, db, include_students=False), "students": []}
     for student in members:
-        progress = {p.item_id: p for p in db.scalars(select(m.TelegramProgress).where(
-            m.TelegramProgress.student_id == student.id,
-            m.TelegramProgress.item_id.in_([item.id for item in items] or [-1]),
-        ))}
         result["students"].append({
             "student": student_json(student),
-            **student_list_stats(items, progress, include_items=True),
+            **progress_summary(student.id, list_id, db, include_items=True, include_passes=True),
         })
     return result
 
@@ -1088,6 +1148,65 @@ def create_telegram_session(assignment_id: int, request: Request, db: Session = 
     queue = telegram_queue(student.id, assignment, db)
     if not queue:
         raise HTTPException(409, "Список уже завершён.")
+    task_list, folder = db.execute(select(m.TaskList, m.Folder).join(m.Folder).where(m.TaskList.id == assignment.list_id)).one()
+    snapshots = [{"key": secrets.token_urlsafe(9), "id": item.id, "list_id": item.list_id,
+                  "data": item.data, "public_data": telegram_public_data(item.data, folder.category),
+                  "source": item.source, "category": folder.category} for item in queue]
+    session = m.TelegramTrainingSession(id=secrets.token_urlsafe(24), student_id=student.id,
+                                        assignment_id=assignment_id, items=snapshots, answers={})
+    db.add(session)
+    db.commit()
+    return telegram_session_json(session, db)
+
+
+@app.post("/api/telegram/assignments/{assignment_id}/restart", status_code=201)
+def restart_telegram_assignment(assignment_id: int, request: Request, db: Session = Depends(get_db)):
+    student = mini_student_from_request(request, db)
+    assignment = telegram_student_assignment(student.id, assignment_id, db)
+    items = [item for item in db.scalars(select(m.Item).where(m.Item.list_id == assignment.list_id).order_by(m.Item.position))
+             if not item.needs_review]
+    if not items:
+        raise HTTPException(409, "В списке нет заданий.")
+    item_ids = [item.id for item in items]
+    progress = {p.item_id: p for p in db.scalars(select(m.TelegramProgress).where(
+        m.TelegramProgress.student_id == student.id,
+        m.TelegramProgress.item_id.in_(item_ids),
+    ))}
+    stats = student_list_stats(items, progress, include_items=True)
+    if stats["total"] == 0 or stats["correct"] != stats["total"]:
+        raise HTTPException(409, "Список ещё не завершён.")
+    existing_count = db.scalar(select(func.count(m.TelegramListPass.id)).where(
+        m.TelegramListPass.student_id == student.id,
+        m.TelegramListPass.list_id == assignment.list_id,
+    )) or 0
+    completed_at = max((p.updated_at for p in progress.values() if p.updated_at), default=m.now())
+    db.add(m.TelegramListPass(
+        student_id=student.id,
+        list_id=assignment.list_id,
+        pass_number=existing_count + 1,
+        total=stats["total"],
+        correct=stats["correct"],
+        clean=stats["clean"],
+        fixed=stats["fixed"],
+        mistakes=stats["mistakes"],
+        items_snapshot=serialize_pass_items(stats["items"]),
+        completed_at=completed_at,
+    ))
+    db.execute(delete(m.TelegramProgress).where(
+        m.TelegramProgress.student_id == student.id,
+        m.TelegramProgress.item_id.in_(item_ids),
+    ))
+    assignment_ids_for_list = list(db.scalars(select(m.HomeworkAssignment.id).where(
+        m.HomeworkAssignment.list_id == assignment.list_id
+    )))
+    for active in db.scalars(select(m.TelegramTrainingSession).where(
+        m.TelegramTrainingSession.student_id == student.id,
+        m.TelegramTrainingSession.assignment_id.in_(assignment_ids_for_list or [assignment_id]),
+        m.TelegramTrainingSession.status == "active",
+    )):
+        active.status = "finished"
+    db.flush()
+    queue = telegram_queue(student.id, assignment, db)
     task_list, folder = db.execute(select(m.TaskList, m.Folder).join(m.Folder).where(m.TaskList.id == assignment.list_id)).one()
     snapshots = [{"key": secrets.token_urlsafe(9), "id": item.id, "list_id": item.list_id,
                   "data": item.data, "public_data": telegram_public_data(item.data, folder.category),

@@ -3,8 +3,8 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { api } from '../api'
 import Modal from './Modal.vue'
 import EmptyState from './EmptyState.vue'
-import StudentWordList from './StudentWordList.vue'
-import { categoryById, initials, percentage } from '../utils'
+import StudentPassHistory from './StudentPassHistory.vue'
+import { categoryById, completionsLabel, initials, percentage } from '../utils'
 
 const props = defineProps({
   student: { type: Object, required: true },
@@ -44,7 +44,7 @@ const lists = computed(() => report.value?.lists || [])
 const activeList = computed(() => lists.value.find(item => item.list_id === activeListId.value) || null)
 
 function listState(list) {
-  if (list.total > 0 && list.correct === list.total) return 'done'
+  if (list.completed || (list.total > 0 && list.correct === list.total)) return 'done'
   if (list.correct > 0 || list.mistakes > 0) return 'active'
   return 'new'
 }
@@ -104,12 +104,17 @@ const subtitle = computed(() => {
               <template v-if="activeList.mistakes"> · не закрыто: {{ activeList.mistakes }}</template>
             </p>
           </div>
-          <span class="badge" :class="activeList.completed ? 'green' : activeList.mistakes ? 'rose' : 'neutral'">
-            {{ activeList.completed ? 'Выполнено' : activeList.correct || activeList.mistakes ? 'В работе' : 'Не начато' }}
-          </span>
+          <div class="drill-badges">
+            <span v-if="activeList.completions > 0" class="badge completions-badge">
+              <Icon name="RotateCw" :size="12" />{{ completionsLabel(activeList.completions) }}
+            </span>
+            <span class="badge" :class="activeList.current_completed ? 'green' : activeList.mistakes ? 'rose' : activeList.completed ? '' : 'neutral'">
+              {{ activeList.current_completed ? 'Выполнено' : activeList.completed ? 'Повтор' : activeList.correct || activeList.mistakes ? 'В работе' : 'Не начато' }}
+            </span>
+          </div>
         </div>
 
-        <StudentWordList :items="activeList.items" :category="activeList.category" />
+        <StudentPassHistory :passes="activeList.passes || []" :fallback-items="activeList.items" :category="activeList.category" />
       </template>
 
       <template v-else>
@@ -165,11 +170,14 @@ const subtitle = computed(() => {
                 </div>
               </div>
               <div class="student-list-right">
+                <span v-if="list.completions > 0" class="badge completions-badge">
+                  <Icon name="RotateCw" :size="11" />{{ completionsLabel(list.completions) }}
+                </span>
                 <span
                   class="badge"
-                  :class="listState(list) === 'done' ? 'green' : listState(list) === 'active' ? '' : 'neutral'"
+                  :class="list.current_completed ? 'green' : listState(list) === 'done' || listState(list) === 'active' ? '' : 'neutral'"
                 >
-                  {{ listState(list) === 'done' ? 'Готово' : listState(list) === 'active' ? 'В работе' : 'Не начато' }}
+                  {{ list.current_completed ? 'Готово' : list.completed ? 'Повтор' : listState(list) === 'active' ? 'В работе' : 'Не начато' }}
                 </span>
                 <Icon name="ChevronRight" :size="17" class="muted" />
               </div>
@@ -402,6 +410,22 @@ const subtitle = computed(() => {
 .drill-title-card p {
   margin-top: 4px;
   font-size: 14px;
+}
+.drill-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  flex-shrink: 0;
+}
+.completions-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: #edf8f3;
+  color: #2f8c6a;
+  border: 1px solid #d1efe1;
 }
 @media (max-width: 720px) {
   .overview-stats {

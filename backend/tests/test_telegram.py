@@ -252,3 +252,94 @@ def test_teacher_student_progress_across_lists_and_groups(client, admin, teacher
 
     # Another user cannot inspect this teacher's student.
     assert client.get(f"/api/telegram/students/{student['id']}/progress", headers=admin).status_code == 404
+
+
+def test_telegram_list_restart_and_pass_history(client, teacher, monkeypatch):
+    monkeypatch.setattr(tg, "BOT_TOKEN", BOT_TOKEN)
+    monkeypatch.setattr(tg, "BOT_USERNAME", "ututor_test_bot")
+    monkeypatch.setattr(tg, "WEBHOOK_SECRET", "")
+    monkeypatch.setattr(tg, "avatar_url_for", lambda _telegram_user_id: None)
+    monkeypatch.setattr(tg, "bot_api", lambda *_args, **_kwargs: None)
+
+    invite_token = parse_qs(urlparse(client.get("/api/telegram/invite", headers=teacher).json()["url"]).query)["start"][0]
+    client.post("/api/telegram/webhook", json={
+        "message": {"chat": {"id": 9200}, "from": TELEGRAM_USER, "text": f"/start {invite_token}"},
+    })
+    student = client.get("/api/telegram/students", headers=teacher).json()[0]
+
+    folder = post(client, "/folders", teacher, name="Ударения", category="stress")
+    task_list = post(client, f"/folders/{folder['id']}/lists", teacher, name="Пара слов", raw="каталОг\nзвонИт")
+    profile = client.post("/api/homework", headers=teacher, json={"name": "11Б", "kind": "group", "note": ""}).json()
+    assert client.post(f"/api/homework/{profile['id']}/students", headers=teacher, json={"student_id": student["id"]}).status_code == 201
+    assert client.post(f"/api/homework/{profile['id']}/lists", headers=teacher, json={"list_id": task_list["id"]}).status_code == 201
+
+    headers = mini_headers(student["id"])
+    assignment = client.get("/api/telegram/me", headers=headers).json()["assignments"][0]
+    assert assignment["completions"] == 0
+    # Cannot restart before completing.
+    assert client.post(f"/api/telegram/assignments/{assignment['id']}/restart", headers=headers).status_code == 409
+
+    # Pass 1: get "каталог" wrong first (index 1), then fix it; get "звонит" right on first try.
+    s1 = client.post(f"/api/telegram/assignments/{assignment['id']}/sessions", headers=headers).json()
+    while s1["status"] == "active":
+        cur = s1["items"][s1["index"]]
+        if cur["word"] == "каталог":
+            choice = 5 if cur["retry"] else 1
+        else:
+            choice = 4
+        client.post(f"/api/telegram/sessions/{s1['id']}/answers", headers=headers,
+                    json={"item_key": cur["key"], "choices": [choice]})
+        s1 = client.post(f"/api/telegram/sessions/{s1['id']}/advance", headers=headers,
+                         json={"item_key": cur["key"]}).json()
+
+    me_after_1 = client.get("/api/telegram/me", headers=headers).json()["assignments"][0]
+    assert me_after_1["completions"] == 1
+    assert me_after_1["current_completed"] is True
+
+    # Restart -> archives Pass 1 and starts Pass 2 fresh.
+    s2 = client.post(f"/api/telegram/assignments/{assignment['id']}/restart", headers=headers)
+    assert s2.status_code == 201
+    s2 = s2.json()
+    assert len(s2["items"]) == 2
+
+    # Mid-Pass 2: completions is still 1, overview still counts list as completed.
+    me_mid_2 = client.get("/api/telegram/me", headers=headers).json()["assignments"][0]
+    assert me_mid_2["completions"] == 1
+    assert me_mid_2["current_completed"] is False
+    assert me_mid_2["correct"] == 0 and me_mid_2["remaining"] == 2
+    overview_mid = client.get("/api/telegram/students", headers=teacher).json()[0]
+    assert overview_mid["homework"]["lists_completed"] == 1
+
+    # Complete Pass 2 cleanly (no mistakes).
+    while s2["status"] == "active":
+        cur = s2["items"][s2["index"]]
+        choice = 5 if cur["word"] == "каталог" else 4
+        client.post(f"/api/telegram/sessions/{s2['id']}/answers", headers=headers,
+                    json={"item_key": cur["key"], "choices": [choice]})
+        s2 = client.post(f"/api/telegram/sessions/{s2['id']}/advance", headers=headers,
+                         json={"item_key": cur["key"]}).json()
+
+    me_after_2 = client.get("/api/telegram/me", headers=headers).json()["assignments"][0]
+    assert me_after_2["completions"] == 2
+    assert me_after_2["current_completed"] is True
+
+    # Teacher student progress report shows 2 passes with separate stats and wrong-answer snapshots.
+    report = client.get(f"/api/telegram/students/{student['id']}/progress", headers=teacher).json()
+    lst = report["lists"][0]
+    assert lst["completions"] == 2
+    assert len(lst["passes"]) == 2
+    pass1, pass2 = lst["passes"]
+    assert (pass1["pass_number"], pass1["status"], pass1["clean"], pass1["fixed"], pass1["mistakes"]) == (1, "completed", 1, 1, 0)
+    assert (pass2["pass_number"], pass2["status"], pass2["clean"], pass2["fixed"], pass2["mistakes"]) == (2, "completed", 2, 0, 0)
+    p1_items = {item["data"]["word"]: item for item in pass1["items"]}
+    assert p1_items["каталог"]["status"] == "fixed"
+    assert p1_items["каталог"]["first_wrong_choices"] == [1]
+    assert p1_items["звонит"]["status"] == "correct"
+    p2_items = {item["data"]["word"]: item for item in pass2["items"]}
+    assert p2_items["каталог"]["status"] == "correct"
+    assert p2_items["каталог"]["first_wrong_choices"] is None
+
+    # Homework list progress endpoint also returns completions and passes.
+    hw_prog = client.get(f"/api/homework/{profile['id']}/lists/{task_list['id']}/progress", headers=teacher).json()
+    assert hw_prog["students"][0]["completions"] == 2
+    assert len(hw_prog["students"][0]["passes"]) == 2

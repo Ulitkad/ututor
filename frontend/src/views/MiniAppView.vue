@@ -1,6 +1,6 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { categoryById, displayOption, displayText, percentage, taskSegments, vowels } from '../utils'
+import { categoryById, completionsLabel, displayOption, displayText, percentage, taskSegments, vowels } from '../utils'
 
 const tg = window.Telegram?.WebApp
 const initData = tg?.initData || ''
@@ -19,6 +19,7 @@ const choices = ref([])
 const feedback = ref(null)
 const busy = ref(false)
 const pendingChoice = ref(null)
+const restartTarget = ref(null)
 
 const current = computed(() => session.value?.items?.[session.value.index])
 const gaps = computed(() => current.value?.parts?.filter(part => 'options' in part) || [])
@@ -89,6 +90,39 @@ async function showDetails(assignment) {
   }
 }
 
+function isCurrentCompleted(assignment) {
+  return Boolean(assignment && assignment.total > 0 && assignment.correct === assignment.total)
+}
+
+function askRestart(assignment) {
+  if (busy.value) return
+  error.value = ''
+  restartTarget.value = assignment
+}
+
+async function confirmRestart() {
+  const assignment = restartTarget.value
+  if (!assignment || busy.value) return
+  busy.value = true
+  error.value = ''
+  try {
+    session.value = await request(`/telegram/assignments/${assignment.id}/restart`, { method: 'POST' })
+    choices.value = session.value.choices || []
+    feedback.value = session.value.feedback || null
+    restartTarget.value = null
+    details.value = null
+    state.value = 'training'
+    selectedAssignment.value = assignment
+    history.pushState({ mini: true }, '')
+    setBack(true)
+  } catch (e) {
+    error.value = e.message
+    restartTarget.value = null
+  } finally {
+    busy.value = false
+  }
+}
+
 async function start(assignment) {
   busy.value = true
   error.value = ''
@@ -155,6 +189,10 @@ async function next() {
 
 async function goBack() {
   error.value = ''
+  if (restartTarget.value) {
+    restartTarget.value = null
+    return
+  }
   if (details.value) {
     details.value = null
     setBack(true)
@@ -234,11 +272,16 @@ function assignmentPercent(a) {
           v-for="assignment in data.assignments"
           :key="assignment.id"
           class="mini-assignment"
-          @click="assignment.correct === assignment.total ? openAssignment(assignment) : start(assignment)"
+          @click="isCurrentCompleted(assignment) ? askRestart(assignment) : start(assignment)"
         >
           <div class="mini-assignment-top">
             <span class="mini-list-icon"><Icon name="FileText" :size="19" /></span>
-            <span class="mini-category">{{ categoryById(assignment.category).short }}</span>
+            <div class="mini-assignment-badges">
+              <span v-if="assignment.completions > 0" class="mini-completions-badge">
+                <Icon name="RotateCw" :size="11" />{{ completionsLabel(assignment.completions) }}
+              </span>
+              <span class="mini-category">{{ categoryById(assignment.category).short }}</span>
+            </div>
           </div>
           <h2>{{ assignment.name }}</h2>
           <p>{{ assignment.total }} слов · {{ assignment.correct }} правильно · {{ assignment.mistakes }} ошибок</p>
@@ -268,7 +311,10 @@ function assignmentPercent(a) {
       <header class="mini-subheader">
         <button type="button" class="mini-back" @click="goBack"><Icon name="ChevronLeft" :size="20" /></button>
         <div>
-          <span class="mini-eyebrow">{{ categoryById(selectedAssignment.category).short }}</span>
+          <span class="mini-eyebrow">
+            {{ categoryById(selectedAssignment.category).short }}
+            <template v-if="selectedAssignment.completions > 0"> · {{ completionsLabel(selectedAssignment.completions) }}</template>
+          </span>
           <h1>{{ selectedAssignment.name }}</h1>
         </div>
       </header>
@@ -288,9 +334,20 @@ function assignmentPercent(a) {
 
       <div class="mini-action-stack">
         <button
+          v-if="isCurrentCompleted(selectedAssignment)"
           type="button"
           class="mini-button primary"
-          :disabled="busy || selectedAssignment.correct === selectedAssignment.total"
+          :disabled="busy"
+          @click="askRestart(selectedAssignment)"
+        >
+          <Icon name="RotateCcw" :size="18" />
+          Пройти заново
+        </button>
+        <button
+          v-else
+          type="button"
+          class="mini-button primary"
+          :disabled="busy || selectedAssignment.total === 0"
           @click="start(selectedAssignment)"
         >
           <Icon name="Play" :size="18" />
@@ -301,7 +358,7 @@ function assignmentPercent(a) {
         </button>
       </div>
 
-      <p v-if="selectedAssignment.correct === selectedAssignment.total" class="complete-note">
+      <p v-if="isCurrentCompleted(selectedAssignment)" class="complete-note">
         <Icon name="CheckCircle2" :size="18" />Список завершён — все слова отвечены правильно.
       </p>
     </template>
@@ -406,6 +463,25 @@ function assignmentPercent(a) {
         </button>
       </section>
     </template>
+
+    <div v-if="restartTarget" class="mini-confirm-overlay" role="dialog" aria-modal="true" @click.self="!busy && (restartTarget = null)">
+      <div class="mini-confirm-dialog">
+        <span class="mini-confirm-icon"><Icon name="RotateCcw" :size="22" /></span>
+        <h2>Начать список сначала?</h2>
+        <p>
+          «{{ restartTarget.name }}» уже пройден<template v-if="restartTarget.completions > 0"> ({{ completionsLabel(restartTarget.completions).toLowerCase() }})</template>.
+          Ты пройдёшь все слова заново, а прошлый результат сохранится для преподавателя.
+        </p>
+        <div class="mini-confirm-actions">
+          <button type="button" class="mini-button primary" :disabled="busy" @click="confirmRestart">
+            <Icon name="RotateCcw" :size="16" />Начать сначала
+          </button>
+          <button type="button" class="mini-button secondary" :disabled="busy" @click="restartTarget = null">
+            Отмена
+          </button>
+        </div>
+      </div>
+    </div>
   </main>
 </template>
 
@@ -488,6 +564,25 @@ function assignmentPercent(a) {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
+}
+.mini-assignment-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.mini-completions-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 500;
+  color: #369372;
+  background: #eaf8f1;
+  padding: 5px 8px;
+  border-radius: 7px;
 }
 .mini-list-icon {
   width: 38px;
@@ -1036,6 +1131,52 @@ function assignmentPercent(a) {
 }
 .next {
   width: 100%;
+}
+.mini-confirm-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  background: rgba(15, 23, 42, 0.42);
+  backdrop-filter: blur(2px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+}
+.mini-confirm-dialog {
+  width: 100%;
+  max-width: 360px;
+  background: #fff;
+  border-radius: 20px;
+  padding: 22px 20px 18px;
+  text-align: center;
+  box-shadow: 0 18px 42px rgba(15, 23, 42, 0.22);
+}
+.mini-confirm-icon {
+  width: 48px;
+  height: 48px;
+  margin: 0 auto 14px;
+  border-radius: 15px;
+  background: #edf7ff;
+  color: #0284c7;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.mini-confirm-dialog h2 {
+  font-size: 18px;
+  color: #1e3148;
+  margin-bottom: 8px;
+}
+.mini-confirm-dialog p {
+  font-size: 13px;
+  line-height: 1.55;
+  color: #6f8296;
+  margin-bottom: 18px;
+}
+.mini-confirm-actions {
+  display: grid;
+  gap: 8px;
 }
 @media (max-width: 380px) {
   .mini-app {
