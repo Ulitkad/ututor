@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { addRandom, displayOption, duplicateRowIndexes, importPrompt, listLabel, normalizeOption, percentage, serializeTask, shuffle, stressLetters, taskEditor, taskLabel, taskSegments } from './utils'
+import { addRandom, displayOption, duplicateRowIndexes, importPrompt, lexicalTokens, listLabel, normalizeOption, percentage, serializeTask, shuffle, stressLetters, taskEditor, taskLabel, taskSegments } from './utils'
 
 describe('training helpers', () => {
   it('adds random unselected tasks without dropping existing selection', () => {
@@ -135,5 +135,49 @@ describe('duplicate tasks', () => {
     expect(duplicateRowIndexes(rows).size).toBe(0)
     expect(duplicateRowIndexes(rows.slice(0, 1)).size).toBe(0)
     expect(duplicateRowIndexes([]).size).toBe(0)
+  })
+})
+
+describe('lexical tasks', () => {
+  const source = '[Коренной] абориген далёкой Австралии, живущий в глубине континента.'
+  const tokens = lexicalTokens('Коренной абориген далёкой Австралии, живущий в глубине континента.')
+
+  it('tokenizes words and punctuation without losing characters', () => {
+    expect(tokens.filter(t => 'word' in t).map(t => t.word)).toEqual([
+      'Коренной', 'абориген', 'далёкой', 'Австралии', 'живущий', 'в', 'глубине', 'континента',
+    ])
+    expect(tokens.map(t => ('word' in t ? t.word : t.text)).join('')).toBe(
+      'Коренной абориген далёкой Австралии, живущий в глубине континента.',
+    )
+    const hyphen = lexicalTokens('Она по-прежнему ждёт.')
+    expect(hyphen.filter(t => 'word' in t).map(t => t.word)).toEqual(['Она', 'по-прежнему', 'ждёт'])
+  })
+
+  it('round-trips through taskEditor and serializeTask and resolves segments', () => {
+    const rawTokens = tokens.map(t => ('word' in t ? { word: t.word } : { text: t.text }))
+    const item = { source, data: { tokens: rawTokens, target: 0 } }
+    const editor = taskEditor(item, 'lexical')
+    expect(editor.sentence).toBe('Коренной абориген далёкой Австралии, живущий в глубине континента.')
+    expect(editor.target).toBe(0)
+    expect(serializeTask({ tokens: rawTokens, target: 0 }, 'lexical')).toBe(source)
+    const segments = taskSegments(item)
+    expect(segments[0]).toEqual({ token: 0, value: 'Коренной' })
+    expect(segments[1]).toEqual({ text: ' ' })
+    expect(segments[2]).toEqual({ token: 1, value: 'абориген' })
+  })
+
+  it('provides a distinct lexical import prompt with formatting rules', () => {
+    const prompts = ['stress', 'spelling', 'grammar', 'lexical'].map(importPrompt)
+    expect(new Set(prompts).size).toBe(4)
+    expect(prompts[3]).toContain('[Коренной] абориген')
+    expect(prompts[3]).toContain('знаки препинания')
+    expect(prompts[3]).toContain('не используются')
+  })
+
+  it('highlights duplicate lexical sentences ignoring case and spacing', () => {
+    const a = { data: { tokens: [{ word: 'Коренной' }, { text: ' ' }, { word: 'абориген' }, { text: '.' }], target: 0 } }
+    const b = { data: { tokens: [{ word: 'коренной' }, { text: '  ' }, { word: 'абориген' }, { text: '.' }], target: 0 } }
+    const c = { data: { tokens: [{ word: 'Памятные' }, { text: ' ' }, { word: 'сувениры' }, { text: '.' }], target: 0 } }
+    expect([...duplicateRowIndexes([a, b, c])]).toEqual([0, 1])
   })
 })

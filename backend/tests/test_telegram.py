@@ -343,3 +343,68 @@ def test_telegram_list_restart_and_pass_history(client, teacher, monkeypatch):
     hw_prog = client.get(f"/api/homework/{profile['id']}/lists/{task_list['id']}/progress", headers=teacher).json()
     assert hw_prog["students"][0]["completions"] == 2
     assert len(hw_prog["students"][0]["passes"]) == 2
+
+
+def test_telegram_lexical_assignment_no_answer_leak_and_retry(client, teacher, monkeypatch):
+    monkeypatch.setattr(tg, "BOT_TOKEN", BOT_TOKEN)
+    monkeypatch.setattr(tg, "BOT_USERNAME", "ututor_test_bot")
+    monkeypatch.setattr(tg, "WEBAPP_URL", "https://ututor.example/mini-app")
+    monkeypatch.setattr(tg, "WEBHOOK_SECRET", "webhook-test-secret")
+    monkeypatch.setattr(tg, "avatar_url_for", lambda _telegram_user_id: None)
+    monkeypatch.setattr(tg, "bot_api", lambda _method, _payload=None: None)
+
+    invite_url = client.get("/api/telegram/invite", headers=teacher).json()["url"]
+    invite_token = parse_qs(urlparse(invite_url).query)["start"][0]
+    client.post("/api/telegram/webhook", json={
+        "update_id": 10,
+        "message": {
+            "chat": {"id": 9010, "type": "private"},
+            "from": TELEGRAM_USER,
+            "text": f"/start {invite_token}",
+        },
+    }, headers={"X-Telegram-Bot-Api-Secret-Token": "webhook-test-secret"})
+
+    student = client.get("/api/telegram/students", headers=teacher).json()[0]
+    folder = post(client, "/folders", teacher, name="Лексика", category="lexical")
+    raw = "[Коренной] абориген далёкой Австралии, живущий в глубине континента, бережно хранит обычаи и традиции своих предков уже много веков."
+    task_list = post(client, f"/folders/{folder['id']}/lists", teacher, name="Плеоназмы", raw=raw)
+    profile = post(client, "/homework", teacher, name="Олег Лексика", kind="student", note="")
+    post(client, f"/homework/{profile['id']}/students", teacher, student_id=student["id"])
+    post(client, f"/homework/{profile['id']}/lists", teacher, list_id=task_list["id"])
+
+    headers = mini_headers(student["id"])
+    assignment = client.get("/api/telegram/me", headers=headers).json()["assignments"][0]
+    assert assignment["category"] == "lexical"
+
+    details = client.get(f"/api/telegram/assignments/{assignment['id']}", headers=headers).json()
+    item_detail = details["items"][0]
+    assert item_detail["display"].startswith("Коренной абориген далёкой Австралии")
+    assert "[" not in item_detail["display"] and "]" not in item_detail["display"]
+    assert "[" not in item_detail["source"] and "]" not in item_detail["source"]
+    assert "далёкой" in item_detail["display"]
+
+    session = client.post(f"/api/telegram/assignments/{assignment['id']}/sessions", headers=headers).json()
+    item_key = session["items"][0]["key"]
+    assert "target" not in session["items"][0]
+    assert "далёкой" in [t.get("word") for t in session["items"][0]["tokens"]]
+
+    wrong = client.post(f"/api/telegram/sessions/{session['id']}/answers", headers=headers,
+                        json={"item_key": item_key, "choices": [1]})
+    assert wrong.status_code == 200 and wrong.json()["correct"] is False
+    assert wrong.json()["correct_answers"] == [0]
+    assert len(wrong.json()["session"]["items"]) == 2
+    assert "далёкой" in wrong.json()["solution"]
+
+    hw_prog = client.get(f"/api/homework/{profile['id']}/lists/{task_list['id']}/progress", headers=teacher).json()
+    assert hw_prog["students"][0]["items"][0]["first_wrong_choices"] == [1]
+
+    advanced = client.post(f"/api/telegram/sessions/{session['id']}/advance", headers=headers,
+                           json={"item_key": item_key}).json()
+    retry_key = advanced["items"][1]["key"]
+    assert advanced["items"][1]["retry"] is True
+    right = client.post(f"/api/telegram/sessions/{session['id']}/answers", headers=headers,
+                        json={"item_key": retry_key, "choices": [0]})
+    assert right.status_code == 200 and right.json()["correct"] is True
+    finished = client.post(f"/api/telegram/sessions/{session['id']}/advance", headers=headers,
+                           json={"item_key": retry_key}).json()
+    assert finished["status"] == "finished"

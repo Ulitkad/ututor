@@ -230,6 +230,13 @@ function stressState(i) {
   return 'dim'
 }
 
+function lexicalState(i) {
+  if (!feedback.value) return ''
+  if (i === feedback.value.correct_answers?.[0]) return 'right'
+  if (i === choices.value[0]) return 'wrong'
+  return 'dim'
+}
+
 function assignmentPercent(a) {
   return percentage(a.correct, a.total)
 }
@@ -384,7 +391,7 @@ function assignmentPercent(a) {
             <Icon :name="item.status === 'correct' ? 'Check' : item.status === 'mistake' ? 'X' : 'Circle'" :size="15" />
           </span>
           <div>
-            <span class="word-text">{{ displayText(item.source) }}</span>
+            <span class="word-text">{{ details.category === 'lexical' ? item.source : displayText(item.source) }}</span>
             <small>
               {{ item.status === 'correct' ? 'Правильно' : item.status === 'mistake' ? 'Нужно повторить' : 'Ещё не отвечено' }}
             </small>
@@ -421,7 +428,9 @@ function assignmentPercent(a) {
                 ? 'Нажми на ударную гласную'
                 : session.category === 'spelling'
                   ? 'Выбери правильное написание'
-                  : 'Выбери верную форму слова'
+                  : session.category === 'lexical'
+                    ? 'Исправьте лексическую ошибку, исключив лишнее слово'
+                    : 'Выбери верную форму слова'
             }}
           </p>
         </div>
@@ -429,10 +438,12 @@ function assignmentPercent(a) {
         <div class="mini-word-stage">
           <div v-if="session.category === 'stress'" class="mini-word stress-word"><template v-for="(segment, i) in segments" :key="`${session.index}-${i}`"><span v-if="'explanation' in segment" class="training-explanation">[{{ displayText(segment.explanation) }}]</span><span v-else-if="'text' in segment">{{ displayText(segment.text) }}</span><button v-else-if="vowels.includes(displayText(segment.value).toLowerCase())" type="button" :class="stressState(segment.letter)" :disabled="busy || complete" @click="answer(segment.letter)">{{ displayText(segment.value) + (feedback?.correct_answers?.[0] === segment.letter ? '\u0301' : '') }}</button><span v-else :class="{ dim: complete }">{{ displayText(segment.value) }}</span></template></div>
 
+          <div v-else-if="session.category === 'lexical'" class="mini-word lexical-word"><template v-for="(segment, i) in segments" :key="`${session.index}-${i}`"><button v-if="'token' in segment" type="button" :class="lexicalState(segment.token)" :disabled="busy || complete" @click="answer(segment.token)">{{ segment.value }}</button><span v-else :class="{ dim: complete }">{{ segment.text }}</span></template></div>
+
           <div v-else class="mini-word" :class="{ 'grammar-word': session.category === 'grammar' }"><template v-for="(segment, i) in segments" :key="`${session.index}-${i}`"><span v-if="'explanation' in segment" class="training-explanation">[{{ displayText(segment.explanation) }}]</span><span v-else-if="'text' in segment">{{ displayText(segment.text) }}</span><span v-else class="mini-gap" :class="[gapState(segment.gap), { 'resolved-empty': isResolvedEmpty(segment.gap) }]"><template v-if="segment.gap < choices.length"><span class="chosen-part" :class="{ 'empty-chip': choices[segment.gap] === '' }">{{ feedback?.results?.[segment.gap] ? displayText(choices[segment.gap]) : displayOption(displayText(choices[segment.gap])) }}</span><span v-if="!feedback?.results?.[segment.gap]" class="correct-part" :class="{ 'empty-chip': feedback?.correct_answers?.[segment.gap] === '' }">{{ displayOption(displayText(feedback?.correct_answers?.[segment.gap])) }}</span></template><span v-else-if="session.category === 'grammar'" class="mini-grammar-hint">({{ displayText(segment.part.hint) }})</span><span v-else class="mini-gap-blank">_</span></span></template></div>
         </div>
 
-        <div v-if="session.category !== 'stress' && !complete" class="mini-options">
+        <div v-if="!['stress', 'lexical'].includes(session.category) && !complete" class="mini-options">
           <button
             v-for="(option, idx) in gaps[choices.length]?.options"
             :key="`${session.index}-${choices.length}-${idx}`"
@@ -446,7 +457,7 @@ function assignmentPercent(a) {
           </button>
         </div>
 
-        <div v-if="session.category !== 'stress' && gaps.length > 1 && !complete" class="mini-gap-steps">
+        <div v-if="!['stress', 'lexical'].includes(session.category) && gaps.length > 1 && !complete" class="mini-gap-steps">
           Пропуск {{ Math.min(choices.length + 1, gaps.length) }} из {{ gaps.length }}
         </div>
 
@@ -955,6 +966,49 @@ function assignmentPercent(a) {
   font-size: 21px;
   line-height: 1.7;
 }
+.mini-word.lexical-word {
+  font-size: 20px;
+  line-height: 1.9;
+}
+.lexical-word button {
+  display: inline;
+  padding: 2px 6px;
+  margin: 0 -1px;
+  border: 1px solid #e4eff7;
+  background: #f8fcff;
+  color: #24384f;
+  border-radius: 7px;
+  font: inherit;
+  line-height: 1.35;
+  opacity: 1;
+}
+.lexical-word button:active:not(:disabled) {
+  background: #e8f5ff;
+  border-color: #93cef0;
+  color: #0284c7;
+}
+.lexical-word button:disabled {
+  opacity: 1;
+  cursor: default;
+}
+.lexical-word button.right {
+  background: #e6f8ef;
+  color: #369771;
+  border-color: #bfe8d6;
+  text-decoration: line-through;
+  text-decoration-thickness: 1.5px;
+}
+.lexical-word button.wrong {
+  background: #fff0f2;
+  color: #d67382;
+  border-color: #f4cad1;
+}
+.lexical-word button.dim,
+.lexical-word span.dim {
+  opacity: 0.45;
+  background: transparent;
+  border-color: transparent;
+}
 .mini-word .training-explanation {
   font-size: 0.62em;
   color: #748799;
@@ -1187,6 +1241,9 @@ function assignmentPercent(a) {
   }
   .mini-word.grammar-word {
     font-size: 19px;
+  }
+  .mini-word.lexical-word {
+    font-size: 18px;
   }
 }
 </style>

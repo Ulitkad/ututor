@@ -149,5 +149,23 @@ describe('teacher student word list breakdown', () => {
     ]
     const grammarRes = await renderWords({ items: grammarItems, category: 'grammar' })
     expect(grammarRes.text).toContain('Ответ ученика: более лучше')
+
+    const lexicalItems = [
+      {
+        id: 40,
+        source: '[Коренной] абориген далёкой Австралии.',
+        solution: 'Абориген далёкой Австралии.',
+        data: {
+          tokens: [{ word: 'Коренной' }, { text: ' ' }, { word: 'абориген' }, { text: ' ' }, { word: 'далёкой' }, { text: ' ' }, { word: 'Австралии' }, { text: '.' }],
+          target: 0,
+        },
+        status: 'mistake',
+        wrong_attempts: 1,
+        first_wrong_choices: [1],
+      },
+    ]
+    const lexicalRes = await renderWords({ items: lexicalItems, category: 'lexical' })
+    expect(lexicalRes.text).toContain('Ответ ученика: абориген')
+    expect(lexicalRes.html).toMatch(/<span class="wrong-mark"[^>]*>абориген<\/span>/)
   })
 })

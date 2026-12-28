@@ -28,4 +28,16 @@ describe('ListEditor collapsible format help', () => {
     expect(html).toContain('Формат: Орфоэпия')
     expect(html).not.toContain('format-help-body')
   })
+
+  it('renders lexical format help collapsed in raw mode and hides explanation tip in visual mode', async () => {
+    const rawHtml = await renderEditor({ folderId: 1, category: 'lexical', mode: 'raw' })
+    expect(rawHtml).toContain('format-help-toggle')
+    expect(rawHtml).toContain('aria-expanded="false"')
+    expect(rawHtml).toContain('Формат: Лексические нормы')
+    expect(rawHtml).not.toContain('format-help-body')
+
+    const visualHtml = await renderEditor({ folderId: 1, category: 'lexical', mode: 'visual' })
+    expect(visualHtml).toContain('id="lexical-sentence"')
+    expect(visualHtml).not.toContain('Установка [тест]')
+  })
 })

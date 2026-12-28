@@ -33,7 +33,7 @@ class NameInput(BaseModel):
 
 
 class FolderInput(NameInput):
-    category: Literal["stress", "spelling", "grammar"]
+    category: Literal["stress", "spelling", "grammar", "lexical"]
     parent_id: int | None = None
 
 
@@ -50,7 +50,7 @@ class ListInput(NameInput):
 
 
 class ParseInput(BaseModel):
-    category: Literal["stress", "spelling", "grammar"]
+    category: Literal["stress", "spelling", "grammar", "lexical"]
     raw: str = Field(min_length=1, max_length=1024 * 1024)
 
 
@@ -77,10 +77,24 @@ class AnswerInput(BaseModel):
     item_id: int
     choices: list[str | int] = Field(min_length=1, max_length=100)
 
+    @field_validator("choices", mode="before")
+    @classmethod
+    def reject_bool_choices(cls, value):
+        if isinstance(value, list) and any(isinstance(v, bool) for v in value):
+            raise ValueError("Недопустимое значение ответа.")
+        return value
+
 
 class TelegramAnswerInput(BaseModel):
     item_key: str = Field(min_length=1, max_length=128)
     choices: list[str | int] = Field(min_length=1, max_length=100)
+
+    @field_validator("choices", mode="before")
+    @classmethod
+    def reject_bool_choices(cls, value):
+        if isinstance(value, list) and any(isinstance(v, bool) for v in value):
+            raise ValueError("Недопустимое значение ответа.")
+        return value
 
 
 class TelegramAdvanceInput(BaseModel):

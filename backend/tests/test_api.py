@@ -309,3 +309,56 @@ def test_nested_folders_and_move_operations(client, admin):
     lib_after = client.get("/api/library", headers=admin).json()
     assert all(f["id"] not in {sub, grandchild} for f in lib_after["folders"])
     assert all(l["id"] != task_list for l in lib_after["lists"])
+
+
+def test_lexical_import_training_validation_and_category_mixing(client, admin):
+    raw = "[Коренной] абориген далёкой Австралии, живущий в глубине континента, бережно хранит обычаи и традиции своих предков уже много веков."
+    imported = client.post("/api/import?category=lexical", headers=admin,
+                           files={"file": ("lexical.txt", raw.encode("utf-8"))})
+    assert imported.status_code == 200
+    assert imported.json()["items"][0]["data"]["target"] == 0
+
+    _, lex_list_id, profile_id, items = setup_training(client, admin, category="lexical", raw=raw)
+    item_id = items[0]["id"]
+    word_count = sum(1 for t in items[0]["data"]["tokens"] if "word" in t)
+
+    # Cannot combine lexical list with grammar list.
+    gram_folder = post(client, "/folders", admin, name="Грамматика", category="grammar")
+    gram_list = post(client, f"/folders/{gram_folder['id']}/lists", admin,
+                     name="Грамматический список", raw="Он (сберечь|сбережёт,сберегёт) здоровье.")
+    post(client, f"/profiles/{profile_id}/lists", admin, list_id=gram_list["id"])
+    gram_item_id = client.get(f"/api/profiles/{profile_id}/lists/{gram_list['id']}/items", headers=admin).json()[0]["id"]
+    assert client.post(f"/api/profiles/{profile_id}/sessions", headers=admin, json={
+        "list_ids": [lex_list_id, gram_list["id"]],
+        "item_ids": [item_id, gram_item_id],
+    }).status_code == 422
+
+    # Start lexical session and ensure answer target is not leaked.
+    session = post(client, f"/profiles/{profile_id}/sessions", admin, list_id=lex_list_id, item_ids=[item_id])
+    public_item = session["items"][0]
+    assert "target" not in public_item
+    assert "target" not in str(public_item["layout"])
+
+    # Invalid choices return 422.
+    for bad in [[-1], [word_count], [True], ["Коренной"], [0, 1]]:
+        res = client.post(f"/api/sessions/{session['id']}/answers", headers=admin,
+                          json={"item_id": item_id, "choices": bad})
+        assert res.status_code == 422, bad
+
+    # Wrong answer records mistake and reveals correct index 0.
+    wrong = post(client, f"/sessions/{session['id']}/answers", admin, item_id=item_id, choices=[1])
+    assert wrong["correct"] is False
+    assert wrong["correct_answers"] == [0]
+    assert wrong["complete"] is True
+    assert wrong["solution"].startswith("Абориген далёкой Австралии")
+
+    results = client.get(f"/api/sessions/{session['id']}/results", headers=admin).json()
+    assert results["total"] == 1 and results["correct"] == 0 and len(results["mistakes"]) == 1
+    assert results["mistakes"][0]["solution"].startswith("Абориген далёкой Австралии")
+    assert client.get(f"/api/profiles/{profile_id}", headers=admin).json()["lists"][0]["mistakes"] == 1
+
+    # Retry with correct answer index 0 updates progress.
+    retry = post(client, f"/profiles/{profile_id}/sessions", admin, list_id=lex_list_id, item_ids=[item_id])
+    right = post(client, f"/sessions/{retry['id']}/answers", admin, item_id=item_id, choices=[0])
+    assert right["correct"] is True and right["complete"] is True
+    assert client.get(f"/api/profiles/{profile_id}", headers=admin).json()["lists"][0]["correct"] == 1

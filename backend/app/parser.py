@@ -3,7 +3,15 @@ import re
 
 from .stress import VOWELS, automatic_stress
 
-CATEGORIES = {"stress": "Орфоэпия", "spelling": "Орфография", "grammar": "Грамматические нормы"}
+CATEGORIES = {
+    "stress": "Орфоэпия",
+    "spelling": "Орфография",
+    "grammar": "Грамматические нормы",
+    "lexical": "Лексические нормы",
+}
+
+LEXICAL_WORD_RE = re.compile(r"[а-яА-ЯёЁa-zA-Z0-9]+(?:-[а-яА-ЯёЁa-zA-Z0-9]+)*")
+LEXICAL_ADJ_RE = re.compile(r"[а-яА-ЯёЁa-zA-Z0-9-]")
 
 
 class ParseError(ValueError):
@@ -78,6 +86,48 @@ def parse_gaps(source, category):
     return {"parts": parts}, False
 
 
+def _tokenize_lexical_fragment(fragment):
+    tokens = []
+    pos = 0
+    for match in LEXICAL_WORD_RE.finditer(fragment):
+        if match.start() > pos:
+            tokens.append({"text": fragment[pos:match.start()]})
+        tokens.append({"word": match.group(0)})
+        pos = match.end()
+    if pos < len(fragment):
+        tokens.append({"text": fragment[pos:]})
+    return tokens
+
+
+def parse_lexical(source):
+    matches = list(re.finditer(r"\[([^\[\]]*)\]", source))
+    remainder = re.sub(r"\[[^\[\]]*\]", "", source)
+    if "[" in remainder or "]" in remainder:
+        raise ParseError("Проверьте парность квадратных скобок; вложенные скобки не допускаются.")
+    if not matches:
+        raise ParseError("Выделите лишнее слово квадратными скобками, например: [Коренной] абориген.")
+    if len(matches) > 1:
+        raise ParseError("В одном предложении должно быть ровно одно лишнее слово в квадратных скобках.")
+    match = matches[0]
+    inner = match.group(1)
+    if not inner.strip():
+        raise ParseError("Лишнее слово в квадратных скобках не может быть пустым.")
+    if inner != inner.strip() or re.search(r"\s", inner):
+        raise ParseError("В квадратных скобках укажите одно лишнее слово без пробелов.")
+    if not LEXICAL_WORD_RE.fullmatch(inner):
+        raise ParseError("Знаки препинания выносите за квадратные скобки: [слово], а не [слово,].")
+    if (match.start() > 0 and LEXICAL_ADJ_RE.match(source[match.start() - 1])) or (
+        match.end() < len(source) and LEXICAL_ADJ_RE.match(source[match.end()])
+    ):
+        raise ParseError("Квадратными скобками нужно выделять целое слово, а не его часть.")
+    prefix_tokens = _tokenize_lexical_fragment(source[:match.start()])
+    target = sum(1 for t in prefix_tokens if "word" in t)
+    tokens = prefix_tokens + [{"word": inner}] + _tokenize_lexical_fragment(source[match.end():])
+    if sum(1 for t in tokens if "word" in t) < 2:
+        raise ParseError("Предложение должно содержать минимум два слова.")
+    return {"tokens": tokens, "target": target}, False
+
+
 def normalize_option(value):
     return " " if value and value.isspace() else value.strip()
 
@@ -89,6 +139,16 @@ def task_layout(source, data):
     Keep it out of data: adding presentation must not invalidate saved progress
     or the answer snapshots of an already running session.
     """
+    if "tokens" in data:
+        layout = []
+        word_index = 0
+        for token in data["tokens"]:
+            if "word" in token:
+                layout.append({"token": word_index})
+                word_index += 1
+            else:
+                layout.append({"text": token["text"]})
+        return layout
     layout = []
     letter_index = gap_index = 0
     tokens = re.findall(r"\[[^\[\]]*\]|\((?:\[[^\[\]]*\]|[^()[\]])*\)|[^[(]+", source)
@@ -130,21 +190,24 @@ def parse_lines(raw, category):
         try:
             if len(source) > 2000:
                 raise ParseError("Строка слишком длинная (максимум 2000 символов).")
-            explanations = []
+            if category == "lexical":
+                data, review = parse_lexical(source)
+            else:
+                explanations = []
 
-            def extract_explanation(match):
-                value = match[1].strip()
-                if not value:
-                    raise ParseError("Пояснение в квадратных скобках не может быть пустым.")
-                explanations.append(value)
-                return ""
+                def extract_explanation(match):
+                    value = match[1].strip()
+                    if not value:
+                        raise ParseError("Пояснение в квадратных скобках не может быть пустым.")
+                    explanations.append(value)
+                    return ""
 
-            body = re.sub(r"\[([^\[\]]*)\]", extract_explanation, source).strip()
-            if "[" in body or "]" in body:
-                raise ParseError("Проверьте парность квадратных скобок; вложенные пояснения не допускаются.")
-            data, review = parse_stress(body) if category == "stress" else parse_gaps(body, category)
-            if explanations:
-                data["explanation"] = "; ".join(explanations)
+                body = re.sub(r"\[([^\[\]]*)\]", extract_explanation, source).strip()
+                if "[" in body or "]" in body:
+                    raise ParseError("Проверьте парность квадратных скобок; вложенные пояснения не допускаются.")
+                data, review = parse_stress(body) if category == "stress" else parse_gaps(body, category)
+                if explanations:
+                    data["explanation"] = "; ".join(explanations)
             result.append({"source": source, "data": data, "needs_review": review,
                            "layout": task_layout(source, data)})
         except ParseError as exc:
@@ -158,4 +221,26 @@ def solution(data):
     if "word" in data:
         i = data["stress"]
         return data["word"] if i is None else data["word"][:i + 1] + "\u0301" + data["word"][i + 1:]
+    if "tokens" in data:
+        word_index = 0
+        removed_first_upper = False
+        kept = []
+        for pos, token in enumerate(data["tokens"]):
+            if "word" in token:
+                if word_index == data["target"]:
+                    if pos == 0 and token["word"] and token["word"][0].isupper():
+                        removed_first_upper = True
+                else:
+                    kept.append(token["word"])
+                word_index += 1
+            else:
+                kept.append(token["text"])
+        text = "".join(kept)
+        text = re.sub(r"[ \t]{2,}", " ", text)
+        text = re.sub(r" +([,.;:!?»)])", r"\1", text)
+        text = re.sub(r"([«(]) +", r"\1", text)
+        text = text.strip()
+        if removed_first_upper and text:
+            text = text[0].upper() + text[1:]
+        return text
     return "".join(p["text"] if "text" in p else p["correct"] for p in data["parts"])

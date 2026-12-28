@@ -97,6 +97,13 @@ function wrongSpellingSegments(item) {
   })
 }
 
+function wrongLexicalWord(item) {
+  const chosen = item.first_wrong_choices?.[0]
+  if (typeof chosen !== 'number') return null
+  const words = (item.data?.tokens || []).filter(t => 'word' in t)
+  return words[chosen]?.word ?? null
+}
+
 function wrongGrammarChoices(item) {
   const choices = item.first_wrong_choices || []
   const gaps = (item.data?.parts || []).filter(p => 'options' in p)
@@ -153,6 +160,7 @@ function wrongGrammarChoices(item) {
             <span class="student-answer-label">Ответ ученика:</span>
             <span v-if="category === 'stress'" class="student-answer-value stress-answer"><template v-for="(seg, idx) in wrongStressSegments(item)" :key="idx"><span v-if="'explanation' in seg" class="task-explanation">[{{ seg.explanation }}]</span><span v-else-if="'text' in seg">{{ seg.text }}</span><span v-else-if="seg.isWrongStress" class="wrong-mark">{{ seg.value + '\u0301' }}</span><span v-else>{{ seg.value }}</span></template></span>
             <span v-else-if="category === 'grammar'" class="student-answer-value"><template v-for="(entry, idx) in wrongGrammarChoices(item)" :key="idx"><span v-if="idx" class="grammar-sep">·</span><span :class="{ 'wrong-mark': entry.isWrong }">{{ displayOption(entry.chosen) }}</span></template></span>
+            <span v-else-if="category === 'lexical'" class="student-answer-value"><span v-if="wrongLexicalWord(item)" class="wrong-mark">{{ wrongLexicalWord(item) }}</span></span>
             <span v-else class="student-answer-value"><template v-for="(seg, idx) in wrongSpellingSegments(item)" :key="idx"><span v-if="'explanation' in seg" class="task-explanation">[{{ seg.explanation }}]</span><span v-else-if="'text' in seg">{{ seg.text }}</span><span v-else-if="seg.isWrong" class="wrong-mark">{{ displayOption(seg.chosen) }}</span><span v-else>{{ seg.chosen }}</span></template></span>
           </div>
           <small class="word-meta">{{ statusLabel(item) }}</small>

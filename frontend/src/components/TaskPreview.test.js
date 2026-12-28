@@ -15,4 +15,18 @@ describe('inline task preview', () => {
       if (solution) expect(text).not.toContain('был |')
     }
   })
+
+  it('highlights the redundant target word for lexical items', async () => {
+    const item = {
+      data: {
+        tokens: [{ word: 'Коренной' }, { text: ' ' }, { word: 'абориген' }, { text: ' ' }, { word: 'далёкой' }, { text: ' ' }, { word: 'Австралии' }, { text: '.' }],
+        target: 0,
+      },
+      layout: [{ token: 0 }, { text: ' ' }, { token: 1 }, { text: ' ' }, { token: 2 }, { text: ' ' }, { token: 3 }, { text: '.' }],
+    }
+    const html = await renderToString(createSSRApp({ render: () => h(TaskPreview, { item, category: 'lexical' }) }))
+    expect(html).toMatch(/<span class="lexical-target"[^>]*>Коренной<\/span>/)
+    expect(html).not.toMatch(/<span class="lexical-target"[^>]*>абориген<\/span>/)
+    expect(html.replace(/<[^>]*>/g, '')).toBe('Коренной абориген далёкой Австралии.')
+  })
 })

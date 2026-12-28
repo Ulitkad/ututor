@@ -173,3 +173,48 @@ def test_layout_annotation_with_parentheses_is_not_a_gap():
 def test_invalid_formats(source, category):
     with pytest.raises(ParseError):
         parse_lines(source, category)
+
+
+def test_lexical_valid_sentences_and_layout():
+    sample = "[Коренной] абориген далёкой Австралии, живущий в глубине континента, бережно хранит обычаи и традиции своих предков уже много веков."
+    item = parse_lines(sample, "lexical")[0]
+    assert not item["needs_review"]
+    assert item["data"]["target"] == 0
+    assert item["data"]["tokens"][0] == {"word": "Коренной"}
+    assert solution(item["data"]) == (
+        "Абориген далёкой Австралии, живущий в глубине континента, "
+        "бережно хранит обычаи и традиции своих предков уже много веков."
+    )
+    assert "target" not in str(item["layout"])
+    word_count = sum(1 for t in item["data"]["tokens"] if "word" in t)
+    assert [p["token"] for p in item["layout"] if "token" in p] == list(range(word_count))
+
+    middle = parse_lines("В мае [месяце], когда цветут сады.", "lexical")[0]
+    assert middle["data"]["target"] == 2
+    assert solution(middle["data"]) == "В мае, когда цветут сады."
+
+    hyphen = parse_lines("Она [по-прежнему] всё ещё ждёт.", "lexical")[0]
+    assert hyphen["data"]["target"] == 1
+    assert hyphen["data"]["tokens"][2] == {"word": "по-прежнему"}
+    assert solution(hyphen["data"]) == "Она всё ещё ждёт."
+
+    quoted = parse_lines("Он сказал: «[Коренной] абориген».", "lexical")[0]
+    assert quoted["data"]["target"] == 2
+    assert solution(quoted["data"]) == "Он сказал: «абориген»."
+
+
+@pytest.mark.parametrize("source", [
+    "Коренной абориген далёкой Австралии.",
+    "[Коренной] [абориген] далёкой Австралии.",
+    "[] абориген далёкой Австралии.",
+    "[коренной житель] Австралии.",
+    "[ Коренной ] абориген.",
+    "[Коренной,] абориген.",
+    "аб[ори]ген Австралии.",
+    "[[Коренной]] абориген.",
+    "[Коренной абориген.",
+    "[Коренной]",
+])
+def test_invalid_lexical_formats(source):
+    with pytest.raises(ParseError):
+        parse_lines(source, "lexical")

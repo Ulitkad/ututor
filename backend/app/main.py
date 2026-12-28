@@ -408,6 +408,9 @@ def public_training_item(item, category):
     if category == "stress":
         return {"id": item.id, "word": data["word"], "explanation": data.get("explanation", ""),
                 "layout": task_layout(item.source, data)}
+    if category == "lexical":
+        return {"id": item.id, "tokens": data["tokens"], "explanation": data.get("explanation", ""),
+                "layout": task_layout(item.source, data)}
     parts = []
     for part in data["parts"]:
         if "text" in part:
@@ -459,7 +462,10 @@ def session_json(session):
     choices = session.answers.get(f"partial:{current['id']}", []) if current else []
     feedback = session.answers.get(str(current["id"])) if current else None
     if choices and not feedback:
-        correct = [p["correct"] for p in current["data"]["parts"] if "options" in p]
+        if "tokens" in current["data"]:
+            correct = [current["data"]["target"]]
+        else:
+            correct = [p["correct"] for p in current["data"]["parts"] if "options" in p]
         checks = [a == b for a, b in zip(choices, correct)]
         feedback = {"complete": False, "correct": all(checks), "results": checks, "correct_answers": correct[:len(choices)]}
     snapshots = {item["id"]: item for item in session.items}
@@ -515,13 +521,23 @@ def answer(session_id: str, data: s.AnswerInput, db: Session = Depends(get_db), 
     if not snapshot:
         raise HTTPException(422, "Задание не входит в тренировку.")
     payload = snapshot["data"]
-    correct_answers = [payload["stress"]] if "word" in payload else [p["correct"] for p in payload["parts"] if "options" in p]
+    if "word" in payload:
+        correct_answers = [payload["stress"]]
+    elif "tokens" in payload:
+        correct_answers = [payload["target"]]
+    else:
+        correct_answers = [p["correct"] for p in payload["parts"] if "options" in p]
     if len(data.choices) > len(correct_answers):
         raise HTTPException(422, "Слишком много ответов.")
     if "word" in payload:
         choice = data.choices[0]
-        if not isinstance(choice, int) or choice < 0 or choice >= len(payload["word"]) or payload["word"][choice] not in "аеёиоуыэюя":
+        if not isinstance(choice, int) or isinstance(choice, bool) or choice < 0 or choice >= len(payload["word"]) or payload["word"][choice] not in "аеёиоуыэюя":
             raise HTTPException(422, "Выберите гласную.")
+    elif "tokens" in payload:
+        choice = data.choices[0]
+        word_count = sum(1 for t in payload["tokens"] if "word" in t)
+        if not isinstance(choice, int) or isinstance(choice, bool) or choice < 0 or choice >= word_count:
+            raise HTTPException(422, "Выберите слово.")
     else:
         gaps = [p for p in payload["parts"] if "options" in p]
         if any(c not in gaps[i]["options"] for i, c in enumerate(data.choices)):
@@ -1028,9 +1044,13 @@ def normalize_yo(value):
 
 
 def telegram_public_item(snapshot):
-    data = snapshot.get("public_data") or normalize_yo(snapshot["data"])
     category = snapshot["category"]
     retry = bool(snapshot.get("retry"))
+    if category == "lexical":
+        data = snapshot.get("public_data") or snapshot["data"]
+        return {"key": snapshot["key"], "id": snapshot["id"], "tokens": data["tokens"], "retry": retry,
+                "explanation": data.get("explanation", ""), "layout": task_layout(snapshot["source"], data)}
+    data = snapshot.get("public_data") or normalize_yo(snapshot["data"])
     if category == "stress":
         return {"key": snapshot["key"], "id": snapshot["id"], "word": data["word"], "retry": retry,
                 "explanation": data.get("explanation", ""), "layout": task_layout(normalize_yo(snapshot["source"]), data)}
@@ -1039,6 +1059,8 @@ def telegram_public_item(snapshot):
 
 
 def telegram_public_data(data, category):
+    if category == "lexical":
+        return {"tokens": data["tokens"], "explanation": data.get("explanation", "")}
     data = normalize_yo(data)
     if category == "stress":
         return data
@@ -1060,6 +1082,8 @@ def telegram_display_source(source, category):
     one.  Details only need to identify the task, so annotations and answer
     lists are replaced with a neutral placeholder before they leave the API.
     """
+    if category == "lexical":
+        return re.sub(r"\[([^\[\]]*)\]", r"\1", source).strip()
     display = re.sub(r"\[[^\[\]]*\]", "", source)
     if category != "stress":
         display = re.sub(r"\([^()]*\)", "___", display)
@@ -1120,8 +1144,11 @@ def telegram_session_json(session, db):
     choices = session.answers.get(f"partial:{current['key']}", []) if current else []
     feedback = session.answers.get(current["key"]) if current else None
     if choices and not feedback:
-        payload = normalize_yo(current["data"])
-        correct = [payload["stress"]] if "word" in payload else [normalize_yo(p["correct"]) for p in payload["parts"] if "options" in p]
+        if "tokens" in current["data"]:
+            correct = [current["data"]["target"]]
+        else:
+            payload = normalize_yo(current["data"])
+            correct = [payload["stress"]] if "word" in payload else [normalize_yo(p["correct"]) for p in payload["parts"] if "options" in p]
         checks = [normalize_yo(a) == b for a, b in zip(choices, correct)]
         feedback = {"complete": False, "correct": all(checks), "results": checks,
                     "correct_answers": correct[:len(choices)]}
@@ -1277,9 +1304,17 @@ def answer_telegram_session(session_id: str, data: s.TelegramAnswerInput, reques
     payload = snapshot["data"]
     if "word" in payload:
         choice = data.choices[0]
-        if not isinstance(choice, int) or choice < 0 or choice >= len(payload["word"]) or payload["word"][choice].lower() not in "аеёиоуыэюя":
+        if not isinstance(choice, int) or isinstance(choice, bool) or choice < 0 or choice >= len(payload["word"]) or payload["word"][choice].lower() not in "аеёиоуыэюя":
             raise HTTPException(422, "Выберите гласную.")
         correct_answers = [payload["stress"]]
+    elif "tokens" in payload:
+        if len(data.choices) > 1:
+            raise HTTPException(422, "Слишком много ответов.")
+        choice = data.choices[0]
+        word_count = sum(1 for t in payload["tokens"] if "word" in t)
+        if not isinstance(choice, int) or isinstance(choice, bool) or choice < 0 or choice >= word_count:
+            raise HTTPException(422, "Выберите слово.")
+        correct_answers = [payload["target"]]
     else:
         gaps = [part for part in payload["parts"] if "options" in part]
         if len(data.choices) > len(gaps):
@@ -1300,7 +1335,7 @@ def answer_telegram_session(session_id: str, data: s.TelegramAnswerInput, reques
     answers = dict(session.answers)
     answers[key] = data.choices
     if complete:
-        result["solution"] = normalize_yo(solution(payload))
+        result["solution"] = solution(payload) if "tokens" in payload else normalize_yo(solution(payload))
         answers[data.item_key] = result
         progress = db.scalar(select(m.TelegramProgress).where(m.TelegramProgress.student_id == session.student_id,
                                                              m.TelegramProgress.item_id == snapshot["id"]))
